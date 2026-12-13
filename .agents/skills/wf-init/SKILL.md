@@ -47,7 +47,7 @@ python -B .agents/skills/wf-init/scripts/probe_workspace.py --workspace .
    - 如本次为**刷新模式**（`.agents/rules/项目基线.md` 已存在），仅列出“与旧基线的差异清单”。
 2. **请用户拍板（每题附离散选项 + 推荐与人话理由）**：
    - **问题 1（Git 存档策略 `git_commit_policy`）**：
-     - `A（个人/新手推荐）` `checkpoint`：你测完说“验收通过”后，我自动帮你打一个本地存档点（绝不上传远端），改坏随时可退回；
+     - `A（个人/新手推荐）` `checkpoint`：你测完说“验收通过”后，我自动帮你打一个本地存档点（只做本地存档，不推送远端），改坏随时可退回；
      - `B（团队/公司项目推荐）` `manual`：全手动提交，我绝不碰 `git commit`；
      - `C` `slice-auto`：每完成一小步并通过验证就打一个本地存档。
    - **问题 2（默认开发模式 `default_exec_mode`）**：

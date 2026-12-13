@@ -34,5 +34,5 @@
 
 ## 三、全局安全刹车与基线保鲜
 
-- **Git 提交策略**：以 `.agents/rules/项目基线.md` 的 `git_commit_policy` 为准；**未配置时一律按最保守的 `manual`（严禁 AI 执行 `git commit`）兜底**。所有档位下，**严禁自动执行 `git push`、合并主干、强推、`git reset --hard` 或无确认删除已有重要文件/数据**。
+- **Git 提交策略**：以 `.agents/rules/项目基线.md` 的 `git_commit_policy` 为准；**未配置时一律按最保守的 `manual`（严禁 AI 执行 `git commit`）兜底**。**`auto` 模式下允许自动 `git push` 与自动合并到 `main`；非 `auto` 模式须用户本次明确要求才可执行；`push` 与合并由研发主管统一执行。所有档位下仍严禁强推（`--force`）、`git reset --hard`、`git clean -fd` 或无确认删除已有重要文件/数据**。
 - **基线事件保鲜**：严禁静默修改本文件或 `.agents/rules/项目基线.md`。规划/执行中若实查发现仓库目录、技术栈或命令已漂移，在当前停机点列出差异并询问用户，获准后再定向刷新 `项目基线.md`。
