@@ -1,7 +1,7 @@
 ---
 name: wf-review
 description: >-
-  Use at Stage 5 (or on demand after wf-fix) to perform strictly read-only, dual-axis independent code review (Spec compliance + Engineering standards) on uncommitted changes, pre-merge branches, or scoped re-reviews after fixes (双轴独立审查 / 跨工具审查 / 阻塞项复审).
+  Run independent read-only dual-axis module reviews during execution, integration review at Stage 5, scoped re-reviews, or requested fix reviews (模块独立审查 / 整体双轴终审 / 定向复审).
 ---
 
 # 阶段 5：双轴独立代码审查（Verify）
@@ -13,23 +13,24 @@ description: >-
 - 轴 1（业务契约审查）核查清单与模板：[resources/spec-review-checklist.md](resources/spec-review-checklist.md)
 - 轴 2（工程规范审查）核查清单与模板：[resources/standards-review-checklist.md](resources/standards-review-checklist.md)
 - 只读预检与机械扫描脚本：[scripts/preflight.py](scripts/preflight.py)
+- [逐轮审查记录](resources/逐轮审查记录.md) · [风险策略](../../rules/风险识别与检查策略.md) · [验证证据检查单](../_shared/验证证据检查单.md)
 
 ## 适用与不适用边界
 
-- **适用**：阶段 4 停机提测后的独立审查（强烈推荐切全新会话或异构模型）；阻塞项修复后的定向复审；分支合并前终审；以及用户主动对 `wf-fix` 修护结果发起的按需复查。
+- **适用**。阶段 4 每个模块自测完成后立即独立核验，阶段 5 全量回归后整体终审，问题修复后定向复审。支持分支终审及用户主动发起的 `wf-fix` 复查。
 - **不适用**：尚未收尾的半成品草稿；直接动手修改源码（**本技能绝对只读**，改代码一律退回 `wf-execute` 或 `wf-fix`）。
 
 ## 硬门禁（不可违背）
 
 1. **绝对只读，严禁改源码与写 Git**：
    - 严禁修改业务源码、配置、测试或 `01/02/03` 的契约正文；严禁执行 `git add`（含 `-N`）、`git commit`、`git push`、`git checkout` 等任何写 Git 命令；
-   - 唯一允许落盘的文件是审查报告 `.docs/<名称>/审查/最新审查.md`（审查 `wf-fix` 时落盘至 `.docs/修护/<修护单名>-审查.md`）；若 `03` 计划存在，仅允许在 2.2「当前关联审查报告状态」登记最新结论与日期，**严禁把切片状态改为 `已验收`**。
-2. **显式读规，不依赖工具自动注入**：跨工具运行时必须显式读取 `通用工程与表达底线.md`、`项目基线.md`（如有）、`03` 第 1/2/5 节与目标切片（或 `wf-fix` 修护单）、对应 `01`/`02` 章节及 `最新提测.md`。
+   - 仅在 `审查/模块审查/M1.md`（按实际模块编号）、`审查/最新审查.md`（整体）或 `.docs/修护/<修护单名>-审查.md` 追加对应报告。允许在 `03` §2.2 登记关联结论与日期。执行者维护进度、审查索引和统计，审查者禁止替用户验收。
+2. **显式读规**。读取通用底线及已有项目基线。完整流读取 `03` 第 1/2/5 节与目标切片、对应 `01`/`02` 章节和 `最新提测.md`。修护流用已确认的修护单提供依据、逐仓起点、变动清单和证据，替代完整流文档。
 3. **判据优先级锁定（防过期误报）**：
    - 完整功能流：`03 第 5 节「已拍板(覆盖契约)」 > 03 第 4 节切片契约 > 01 需求说明（人话前截优先） > 02 方案设计`；
    - 通道一修护流：已确认的 `修护记录单` 方案与期望行为。
 4. **先跑 `preflight.py` 冻结全量范围（含 Untracked 新文件）**：
-   - 严禁只跑 `git diff`（会彻底漏审全部未跟踪新文件）；必须先运行只读 `preflight.py` 冻结分支、`HEAD` SHA、全部 Modified 与 Untracked 文件，并与 `最新提测.md` 交叉对账。
+   - 先运行只读 `preflight.py` 冻结分支、提交及变动文件，含全部未跟踪文件。对照当前提测单或修护单的完整路径清单。
 5. **双轴隔离、分栏呈现、严禁合并打分**：
    - 严禁在刚写完代码的同一会话里顺手自审；
    - 若当前运行时支持派发只读子代理，完成 Stage 0 预检后**并行派发 2 个不带编码历史的只读子代理**分别执行「业务契约审查」与「工程规范审查」（子代理不得再派生子代理）；不支持子代理时，在全新干净会话内先完整产出轴 1 并落定结论，再独立执行轴 2。
@@ -37,37 +38,44 @@ description: >-
    - 将 `最新提测.md` 中的所有陈述与“已简化”自辩视为**待核实主张**，必须回真实源码与测试打假核验；
    - 单凭静态 Diff 无法核实的项（如实机视觉效果、真库事务、真实第三方联调）必须单列至 `⚠️ 无法仅凭静态 Diff 核验`，严禁静默跳过。
 
-## 三种审查模式
+## 审查场景与采集方式
 
 | 模式 | 触发场景 | 范围采集方式 | 重点目标 |
 | --- | --- | --- | --- |
-| **模式 A：工作区未提交审查（默认）** | 阶段 4 待测模块审查，或 `wf-fix` 轻量修护按需审查 | `preflight.py --mode working`（Modified + 全量 Untracked） | 核验需求与黄金样例落地、跨端契约一致、工程质量与项目基线红线 |
-| **模式 B：分支合并前终审（Pre-Merge）** | 用户指定基线分支合并前终审（`auto` 成品或整分支合并） | `preflight.py --mode range --base <BASE> --head HEAD`（脚本内部自动取 `merge-base`） | 查跨切片拼接缝、回归影响、全局基线与安全脱敏 |
-| **模式 C：修复后定向复审** | 存在上一轮 `最新审查.md` 且已回修 | 当前变动 + 上一轮 `最新审查.md` + `最新提测.md` | **仅逐条核销上一轮 `阻塞`/`重要` 项并查修复增量有无新破坏，严禁翻旧账制造新噪音** |
+| **模式 A 模块** | `step`、`auto` 每个模块必做 | `--mode module --plan <03> --module M1` | 本模块的全部切片、真实证据和风险专项 |
+| **模式 B 整体** | 阶段 5 必做 | `--mode module --plan <03> --module 整体` | 各仓首个起点到当前磁盘，跨模块契约、共享逻辑、后续变化与全量回归 |
+| **模式 C 定向复审** | 已有完整报告，完成回修或存档后核对增量 | 沿用原模式、范围与起点，关联上一轮及最新提测 | 逐项核销、检查修复增量及受影响路径。扩大范围则改做完整双轴 |
+| **按需修护** | 用户选择独立审查 | `--mode module --fix-record <修护单>` | 读取逐仓起点，汇总全部仓库后与同一张修护单对账 |
+| **其他只读检查** | 单独分支或工作区审查 | 未提交用 `working`，已提交区间用 `range`，单仓混合用 `module --repos . --base <固定 SHA>` | 分支以共同祖先为准 |
 
 ## 执行流程
 
 ### Stage 0：只读范围冻结与机械预检
-在工作区根目录运行只读脚本（`--repos auto` 自动发现含改动的仓库；单仓项目直接传 `--repos .`）：
+在工作区根目录执行。使用计划时逐仓读取 §2.3，先对照 §1.3 的仓库清单。将示例路径和模块替换成实际值。
 
 ```powershell
-# 模式 A（未提交变动，含全部 Untracked 新文件）
-python -B .agents/skills/wf-review/scripts/preflight.py --workspace . --repos auto --mode working --delivery .docs/<名称>/审查/最新提测.md
+# 模式 A，模式 B 将 M1 换成 整体，并刷新整批清单
+python -B .agents/skills/wf-review/scripts/preflight.py --mode module --plan '.docs/示例/03-示例-实现切片计划.md' --module 'M1' --delivery '.docs/示例/审查/最新提测.md'
 
-# 模式 B（分支合并前终审，脚本自动基于 merge-base 比较，不受主干新提交污染）
-python -B .agents/skills/wf-review/scripts/preflight.py --workspace . --repos <仓库列表或.> --mode range --base main --head HEAD
+# 修护单第 5 节同时提供全部仓库起点和改动清单
+python -B .agents/skills/wf-review/scripts/preflight.py --mode module --fix-record '.docs/修护/日期-简述.md'
+
+# 按需工作区检查与分支检查
+python -B .agents/skills/wf-review/scripts/preflight.py --repos '.' --mode working
+python -B .agents/skills/wf-review/scripts/preflight.py --repos '.' --mode range --base 'main' --head 'HEAD'
 ```
 
-冻结输出的快照指纹、变动文件全表、`最新提测.md` 对账差异及全部 `MECH-*` 机械命中项（必须在轴 2 逐条复核源码，区分确认违规与误报豁免）。
+采集错误返回非零，立即处理。退出码 0 时仍须核对变动来源、旧新路径、提交、暂存与磁盘差异、所有 `MECH-*` 和跳过内容扫描的文件。传入 `--delivery` 或 `--fix-record` 时核对 `delivery_check.matched` 或对应的 Markdown 对账结论。多仓按仓库与完整相对路径汇总后双向对账，差异须在放行前澄清并更新清单。旧修护单先补核第 5 节逐仓起点和清单。模块按最终磁盘内容核查，已还原项和各存档中独有的变化另核实，尤其检查已存档的敏感信息。报告使用本次 `审查快照` 原文或 `--json` 的 `snapshot`。落结论前复跑核对指纹，变化时重新确认受影响范围。
 
 ### Stage 1：精准裁剪审查上下文
-显式读取底线与项目基线、目标 `03` 切片（或 `wf-fix` 修护单）与点名的 `01`/`02` 章节、`最新提测.md`（如有），只加载与本次改动关联的源码与测试文件，防止上下文爆炸。
+按硬门禁第 2 条读取对应通道的依据，查实际源码和测试。按风险读取相关场景、设计反例、[历史缺陷](../_shared/historical-defects/README.md) 和专项证据。整体审查核对所有模块报告与提交演进，确认后续模块有无破坏已审行为，必要时重新审受影响模块。
 
 ### Stage 2：双轴独立审查（或模式 C 定向复审）
-- **模式 A / B**：按硬门禁第 5 条隔离执行：
+- **模式 A / B、按需修护和单独分支首审** 均按硬门禁第 5 条隔离执行。修护使用修护单逐仓核对，全单留存一份含各仓起点和终点的快照，后续沿原始记录执行模式 C。
   1. **轴 1：业务契约审查** → 执行 [resources/spec-review-checklist.md](resources/spec-review-checklist.md) 全部 7 维核验；
   2. **轴 2：工程规范审查** → 复核 Stage 0 全部 `MECH-*` 命中，并执行 [resources/standards-review-checklist.md](resources/standards-review-checklist.md) 全部 5 维核验（含项目基线原生 linter/test 结果与项目专属红线）。
-- **模式 C（定向复审）**：按 [resources/spec-review-checklist.md](resources/spec-review-checklist.md) 末尾模式 C 模板逐条核销上一轮 `阻塞`/`重要` 项，并查修复增量是否引入新问题。
+- **模式 C**。沿用原报告追加核销记录。核验根因、漏检原因、同类入口、修复前后证据及新影响。只发生等价存档时比对原已审范围和内容，重采快照，追加定向版本复核。缺乏等价证据时重新双轴审查。
+- 仅一个模块且范围、版本、验证要求完全一致时，阶段 5 可引用模块结论，仍要核对全量回归、采集 `整体` 快照并在整体报告写明来源和两轴结论。多模块整体验证覆盖全部模块并重新检查组合风险。
 
 ### Stage 3：分级裁决 + 落盘报告 + 分流回修指引
 1. **严重度与放行门禁**：
@@ -78,11 +86,11 @@ python -B .agents/skills/wf-review/scripts/preflight.py --workspace . --repos <�
    `[级别] 标题 | 大白话 | 定位（repo:file:line）| 违背依据 | 实际后果 | 最小修复建议`
    - **大白话紧贴标题下方**（2~3 句给非专业同事看）：先说现在用起来会出什么现象，再点一句为什么得改；**不写路径、条款号、类名和规则编号**，不照抄下方修复步骤。
 3. **落盘并给出精准下一步出口（区分代码问题 vs 源头设计问题）**：
-   - 覆盖写入 `.docs/<名称>/审查/最新审查.md`（或修护单审查文件），在对话中原样输出；
+   - 按 [逐轮审查记录](resources/逐轮审查记录.md) 在对应报告追加本轮证据。模块判定交执行者处理，整体验收后才进入交付。独立能力不足采用风险策略 §3 的接力方式。
    - 若 **`不通过`**：
-     - 属代码实现缺陷 → 给出复制给 `wf-execute`（或 `wf-fix`）的原地修复指令，提示修完刷新 `最新提测.md` 后跑本技能模式 C 定向复审；
+     - 属代码实现或测试缺陷 → 交 `wf-execute` 或 `wf-fix` 原地修复，补证后定向复审。属切片遗漏 → 交 `wf-plan` 修正受影响的契约及映射。
      - **属源头需求遗漏或 `02` 设计本身有缺陷** → 明确单列出来，提示先回 `wf-clarify` / `wf-design` 修正口径并同步 `03` 切片，不要硬在代码里打补丁；
-   - 若 **`通过`**：列出 `⚠️ 无法仅凭静态 Diff 核验` 人工测试项，提示人工测试通过后按 `git_commit_policy` 提交或进入 `wf-ship`。
+   - 若 **`通过`**，列出人工需实测的项，交回 `wf-execute` 按模式推进或停机。必需的真实链路证据缺失时，先返回补证。
 
 ## 防跑偏自查（Red Flags）
 

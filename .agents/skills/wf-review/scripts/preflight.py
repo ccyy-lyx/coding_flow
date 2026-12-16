@@ -2,10 +2,11 @@
 """Read-only preflight collector and language-agnostic mechanical scanner for wf-review.
 
 Strictly read-only:
-- Only invokes read-only git commands (rev-parse, status, merge-base, diff, show).
+- Only invokes read-only git commands (rev-parse, status, merge-base, diff, show, log, ls-files).
 - Never mutates working tree, index, branches, or repository files.
 - Captures BOTH tracked modifications AND all untracked new files (-uall) in working mode.
 - Uses git merge-base in range mode so diverged base-branch commits never pollute feature reviews.
+- In module mode anchors each participating repository to its own immutable starting commit.
 """
 
 from __future__ import annotations
@@ -14,11 +15,16 @@ import argparse
 import datetime as dt
 import json
 import re
-import subprocess
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "_shared"))
+from review_scope import (contract_digest, git_output, plan_bases, repo_id, review_fingerprint, run_git,
+                          scope_bases, validate_base, worktree_digest)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -81,10 +87,12 @@ DEBUG_LEFTOVER_RE = re.compile(
 @dataclass
 class ChangedFile:
     path: str
-    status: str  # untracked | added | modified | deleted | renamed
+    status: str  # untracked | added | modified | deleted | renamed | reverted
     old_path: Optional[str] = None
     line_count: Optional[int] = None
     added_lines: int = 0
+    sources: List[str] = field(default_factory=list)
+    previous_paths: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -111,20 +119,7 @@ class RepoReport:
     files: List[ChangedFile] = field(default_factory=list)
     findings: List[Finding] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
-
-
-def run_git(repo_path: Path, args: Sequence[str]) -> Tuple[int, str, str]:
-    cmd = ["git", "-c", "core.quotepath=false", "-C", str(repo_path), *args]
-    proc = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    return proc.returncode, proc.stdout, proc.stderr
+    worktree_digest: str = ""
 
 
 def is_git_repo(path: Path) -> bool:
@@ -174,8 +169,7 @@ def discover_repos(workspace: Path) -> List[Path]:
     for child in sorted(workspace.iterdir(), key=lambda p: p.name.lower()):
         if child.name.startswith(".") or not is_git_repo(child):
             continue
-        rc, out, _ = run_git(child, ["status", "--porcelain=v1", "-uall"])
-        if rc == 0 and out.strip():
+        if git_output(child, "status", "--porcelain=v1", "-uall").strip():
             repos.append(child)
     return repos
 
@@ -250,7 +244,7 @@ def get_added_line_numbers(diff_text: str) -> Set[int]:
             continue
         if not in_hunk:
             continue
-        if line.startswith(("+++", "---", "\\", "-")):
+        if line.startswith(("\\", "-")):
             continue
         if line.startswith("+"):
             added.add(cur_line)
@@ -267,6 +261,8 @@ def read_file_text(
         rc, out, _ = run_git(repo_path, ["show", f"{head_ref}:{rel_path}"])
         return out if rc == 0 else None
     full = repo_path / rel_path
+    if full.is_symlink():
+        return str(full.readlink())
     if not full.is_file():
         return None
     try:
@@ -321,7 +317,8 @@ def check_file_level_rules(
     # MECH-SCOPE-01: forbidden paths from 项目基线.md
     for fp in forbidden_paths:
         fp_norm = normalize_rel_path(fp).lower()
-        if fp_norm and fp_norm in low:
+        paths = [low, changed.old_path or "", *changed.previous_paths]
+        if fp_norm and any(fp_norm in path.lower() for path in paths):
             findings.append(
                 Finding(
                     "MECH-SCOPE-01",
@@ -334,7 +331,7 @@ def check_file_level_rules(
             )
 
     # MECH-HYG-02: oversized file in working tree
-    if mode == "working" and changed.status != "deleted" and Path(norm).name not in LOCK_FILENAMES:
+    if mode != "range" and changed.status != "deleted" and Path(norm).name not in LOCK_FILENAMES:
         full = repo_path / norm
         try:
             if full.is_file() and full.stat().st_size > LARGE_FILE_BYTES:
@@ -520,14 +517,57 @@ def scan_common_code_hygiene(
     return findings
 
 
+def module_files(repo: Path, base: str, head: str) -> List[ChangedFile]:
+    """分别追踪改动来源，再用起点到磁盘的净差异确定最终状态。"""
+    def changes(*refs: str) -> List[ChangedFile]:
+        raw = git_output(repo, "diff", "--name-status", "-z", "-M", *refs, "--")
+        return parse_diff_name_status_z(raw)
+
+    if git_output(repo, "ls-files", "--unmerged", "-z"):
+        raise ValueError("存在未合并文件，无法确定模块最终内容")
+    sources: Dict[str, List[str]] = {}
+    origins: Dict[str, List[str]] = {}
+    # 逐个提交列出历史路径，覆盖先提交后还原的内容。首父链上的合并按实际引入的树差异采集。
+    committed = git_output(repo, "log", "--reverse", "--first-parent", "--diff-merges=first-parent",
+                           "--format=", "--name-status", "-z", "-M", f"{base}..{head}", "--")
+    for layer, files in [("committed", parse_diff_name_status_z(committed)),
+                         ("staged", changes("--cached", head)), ("unstaged", changes())]:
+        for change in files:
+            if change.old_path:
+                origins[change.path] = origins.pop(change.old_path, []) + [change.old_path]
+                sources[change.path] = sources.pop(change.old_path, [])
+            layers = sources.setdefault(change.path, [])
+            if layer not in layers:
+                layers.append(layer)
+
+    final = {change.path: change for change in changes(base)}
+    untracked = git_output(repo, "ls-files", "--others", "--exclude-standard", "-z")
+    for name in untracked.split("\0"):
+        if name:
+            # 暂存删除又在原路径重建时，实际磁盘仍有内容，须全量扫描。
+            final[name] = ChangedFile(name, "untracked")
+            sources.setdefault(name, []).append("untracked")
+    for name in sources.keys() - final.keys():
+        # 包括已提交后本地撤回、暂存后又还原的路径，保留来源以便对账。
+        final[name] = ChangedFile(name, "reverted")
+    for name, change in final.items():
+        change.sources = sources.get(name, [])
+        change.previous_paths = origins.get(name, [])
+        if not change.old_path and change.previous_paths:
+            change.old_path = change.previous_paths[0]
+    return [final[name] for name in sorted(final)]
+
+
 def inspect_repo(
     repo_path: Path,
     mode: str,
     base_ref: Optional[str],
     head_ref: Optional[str],
     forbidden_paths: Sequence[str],
+    name: Optional[str] = None,
+    plan_path: Optional[Path] = None,
 ) -> RepoReport:
-    repo_name = repo_path.name
+    repo_name = name or repo_path.name
     if not is_git_repo(repo_path):
         return RepoReport(
             repo=repo_name,
@@ -542,7 +582,7 @@ def inspect_repo(
 
     rc_b, out_b, _ = run_git(repo_path, ["rev-parse", "--abbrev-ref", "HEAD"])
     branch = out_b.strip() if rc_b == 0 else "UNKNOWN"
-    rc_h, out_h, _ = run_git(repo_path, ["rev-parse", "--short", "HEAD"])
+    rc_h, out_h, _ = run_git(repo_path, ["rev-parse", "--verify", "HEAD"])
     head_sha = out_h.strip() if rc_h == 0 else "UNBORN"
 
     report = RepoReport(
@@ -555,43 +595,54 @@ def inspect_repo(
         head_ref=head_ref,
     )
 
-    diff_base = base_ref
+    try:
+        if mode != "range":
+            report.worktree_digest = worktree_digest(repo_path, plan_path)
+        collect_files(repo_path, report, forbidden_paths)
+        if mode != "range":
+            changed_head = rc_h == 0 and git_output(repo_path, "rev-parse", "HEAD").strip() != head_sha
+            if changed_head or worktree_digest(repo_path, plan_path) != report.worktree_digest:
+                raise ValueError("采集期间版本或工作区变化，请重新预检")
+    except (OSError, ValueError) as error:
+        report.errors.append(str(error))
+    return report
+
+
+def collect_files(repo_path: Path, report: RepoReport, forbidden_paths: Sequence[str]) -> None:
+    mode, base_ref, head_ref = report.mode, report.base_ref, report.head_ref
+    repo_name = report.repo
+    diff_base = "HEAD"
     if mode == "working":
-        rc, out, err = run_git(repo_path, ["status", "--porcelain=v1", "-z", "-uall"])
-        if rc != 0:
-            report.errors.append(f"git status 失败: {err.strip()}")
-            return report
-        files = parse_status_porcelain_z(out)
+        files = parse_status_porcelain_z(git_output(repo_path, "status", "--porcelain=v1", "-z", "-uall"))
+    elif mode == "module":
+        if not base_ref or head_ref != "HEAD":
+            raise ValueError("module 模式须提供模块起始提交并以当前 HEAD 与工作区为终点")
+        diff_base = validate_base(repo_path, base_ref, report.head_sha)
+        report.base_ref = diff_base
+        files = module_files(repo_path, diff_base, report.head_sha)
     else:
         if not base_ref:
-            report.errors.append("range 模式必须指定 --base")
-            return report
-        href = head_ref or "HEAD"
-        rc_mb, out_mb, _ = run_git(repo_path, ["merge-base", base_ref, href])
-        if rc_mb == 0 and out_mb.strip():
-            diff_base = out_mb.strip()
-            report.merge_base = diff_base[:7]
-        rc, out, err = run_git(
-            repo_path, ["diff", "--name-status", "-z", f"{diff_base}..{href}"]
-        )
-        if rc != 0:
-            report.errors.append(f"git diff {diff_base}..{href} 失败: {err.strip()}")
-            return report
-        files = parse_diff_name_status_z(out)
+            raise ValueError("range 模式必须指定 --base")
+        head_ref = git_output(repo_path, "rev-parse", "--verify", "--end-of-options", f"{head_ref or 'HEAD'}^{{commit}}").strip()
+        base = git_output(repo_path, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}").strip()
+        report.head_sha = head_ref
+        report.merge_base = git_output(repo_path, "merge-base", base, head_ref).strip()
+        diff_base = f"{report.merge_base}..{head_ref}"
+        files = parse_diff_name_status_z(git_output(repo_path, "diff", "--name-status", "-z", "-M", diff_base))
 
     for cf in files:
         report.files.append(cf)
         report.findings.extend(
             check_file_level_rules(repo_name, repo_path, cf, mode, forbidden_paths)
         )
-        if cf.status == "deleted" or should_skip_content_scan(cf.path):
+        if cf.status in {"deleted", "reverted"} or should_skip_content_scan(cf.path):
             continue
 
         content = read_file_text(
             repo_path, cf.path, mode, head_ref if mode == "range" else None
         )
         if content is None:
-            continue
+            raise ValueError(f"无法读取被审文件 {cf.path}")
         total_lines = len(content.splitlines())
         cf.line_count = total_lines
 
@@ -599,17 +650,8 @@ def inspect_repo(
             target_lines = set(range(1, total_lines + 1))
             cf.added_lines = total_lines
         else:
-            if mode == "working":
-                rc_d, diff_out, _ = run_git(
-                    repo_path, ["diff", "HEAD", "--unified=0", "--", cf.path]
-                )
-            else:
-                href = head_ref or "HEAD"
-                rc_d, diff_out, _ = run_git(
-                    repo_path,
-                    ["diff", "--unified=0", f"{diff_base}..{href}", "--", cf.path],
-                )
-            target_lines = get_added_line_numbers(diff_out) if rc_d == 0 else set()
+            diff_out = git_output(repo_path, "diff", "--no-ext-diff", "--unified=0", diff_base, "--", cf.path)
+            target_lines = get_added_line_numbers(diff_out)
             cf.added_lines = len(target_lines)
 
         if not target_lines:
@@ -618,55 +660,105 @@ def inspect_repo(
         report.findings.extend(scan_common_code_hygiene(repo_name, cf.path, content, target_lines))
         report.findings.extend(scan_secrets_and_ips(repo_name, cf.path, content, target_lines))
 
-    return report
-
 
 def scan_docs_dir(docs_dir: Path) -> List[Finding]:
     findings: List[Finding] = []
     if not docs_dir.is_dir():
-        return findings
+        raise ValueError(f"文档扫描目录不存在 {docs_dir}")
     for fp in sorted(docs_dir.rglob("*.md")):
         if not fp.is_file():
             continue
-        try:
-            text = fp.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
+        text = fp.read_text(encoding="utf-8", errors="replace")
         rel = normalize_rel_path(str(fp.relative_to(docs_dir)))
         all_lines = set(range(1, len(text.splitlines()) + 1))
         findings.extend(scan_secrets_and_ips(".docs", rel, text, all_lines, allow_md=True))
     return findings
 
 
+def delivery_paths(text: str, reports: Sequence[RepoReport]) -> Tuple[Dict[str, str], Counter, List[str]]:
+    """只解析清单条目，兼容旧版按仓库分组的路径，禁止文件名子串匹配。"""
+    paths = {}
+    renames = Counter()
+    conflicts = []
+    default = reports[0].repo if len(reports) == 1 else ""
+    current = default
+    text = re.sub(r"^\s*```.*?^\s*```[^\n]*", "", text, flags=re.M | re.S)
+    section = re.search(r"^### [45]\. [^\n]*改动清单.*?(?=^#{1,3} |\Z)", text, re.M | re.S)
+    if section:
+        text = section.group()
+    labels = {"新增": "added", "修改": "modified", "删除": "deleted", "重命名": "renamed",
+              "移动": "renamed", "还原": "reverted", "未跟踪": "untracked"}
+    for line in text.replace("\\", "/").splitlines():
+        heading = re.search(r"仓库\s*`([^`]+)`", line)
+        if heading:
+            current = heading.group(1)
+            continue
+        entry = re.match(r"^\s*[-*]?\s*`?\[([^\]]+)\]`?\s*(.*)", line)
+        status = ""
+        if entry:
+            status = labels.get(entry[1], entry[1])
+            if status not in labels.values():
+                continue
+            values = re.findall(r"`([^`]+)`", entry[2]) or [entry[2].strip()]
+        elif line.startswith("已改："):
+            values = [line[3:].strip(" `")]
+        elif re.fullmatch(r"[\w./-]+:[^`]+", line.strip(" `")):
+            values = [line.strip(" `")]
+        else:
+            continue
+        chain = []
+        for value in values:
+            repo, sep, name = value.partition(":")
+            if not sep:
+                repo, name = current, value
+            key = f"{repo}:{normalize_rel_path(name)}"
+            # 改名链描述历史，同一路径还可单列最终的新增、删除或还原。
+            if status in ("renamed", ""):
+                paths.setdefault(key, status)
+            else:
+                if paths.get(key) not in (None, "", "renamed", status):
+                    conflicts.append(f"{key} 的清单类型相互冲突")
+                paths[key] = status
+            chain.append(key)
+        if status == "renamed":
+            if len(chain) < 2:
+                conflicts.append(f"重命名缺少两端 {chain}")
+            renames.update(zip(chain, chain[1:]))
+    return paths, renames, conflicts
+
+
 def cross_check_delivery(
     delivery_path: Path, reports: Sequence[RepoReport]
 ) -> Dict[str, object]:
-    if not delivery_path.is_file():
-        return {
-            "exists": False,
-            "path": str(delivery_path),
-            "unmentioned_files": [],
-            "note": "未找到 最新提测.md（可能尚未落盘或非阶段 4 交付）",
-        }
-    text = delivery_path.read_text(encoding="utf-8", errors="replace").replace("\\", "/")
-    unmentioned: List[str] = []
+    exists = delivery_path.is_file()
+    text = delivery_path.read_text(encoding="utf-8-sig") if exists else ""
+    declared, renames, mismatches = delivery_paths(text, reports)
+    actual = {}
+    expected_renames = Counter()
     for rep in reports:
         for cf in rep.files:
-            if should_skip_content_scan(cf.path):
-                continue
-            norm = normalize_rel_path(cf.path)
-            base = Path(norm).name
-            if norm not in text and base not in text:
-                unmentioned.append(f"{rep.repo}:{norm} ({cf.status})")
+            actual[f"{rep.repo}:{cf.path}"] = cf.status
+            previous = cf.previous_paths or ([cf.old_path] if cf.old_path else [])
+            for old, new in zip(previous, previous[1:] + [cf.path]):
+                actual.setdefault(f"{rep.repo}:{old}", "原路径")
+                expected_renames[(f"{rep.repo}:{old}", f"{rep.repo}:{new}")] += 1
+    missing = [f"{key} ({actual[key]})" for key in sorted(actual.keys() - declared.keys())]
+    extra = sorted(declared.keys() - actual.keys())
+    if renames != expected_renames:
+        mismatches.append("重命名起点、去向或中间路径与实际不符")
+    for key in sorted(declared.keys() & actual.keys()):
+        status = actual[key]
+        expected = {"untracked": ("added", "untracked"), "原路径": ("renamed", "deleted")}.get(status, (status,))
+        if declared[key] and declared[key] not in expected:
+            mismatches.append(f"{key} 的清单类型 {declared[key]} 与实际状态 {status} 冲突")
     return {
-        "exists": True,
+        "exists": exists,
         "path": str(delivery_path),
-        "unmentioned_files": unmentioned,
-        "note": (
-            "全部磁盘源码变动均已在交接单中提及"
-            if not unmentioned
-            else f"发现 {len(unmentioned)} 个磁盘变动文件未在 最新提测.md 中提及，请核实是否漏报或越界改动"
-        ),
+        "unmentioned_files": missing,
+        "extra_files": extra,
+        "status_mismatches": mismatches,
+        "matched": exists and not missing and not extra and not mismatches,
+        "note": f"漏报 {len(missing)} 项，多报 {len(extra)} 项，类型不符 {len(mismatches)} 项" if exists else "未找到提测清单",
     }
 
 
@@ -676,6 +768,7 @@ def render_markdown(
     reports: Sequence[RepoReport],
     delivery_check: Optional[Dict[str, object]],
     doc_findings: Sequence[Finding],
+    snapshot: Optional[dict] = None,
 ) -> str:
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines: List[str] = [
@@ -708,6 +801,8 @@ def render_markdown(
         for rep in reports:
             for e in rep.errors:
                 lines.append(f"- `{rep.repo}`：{e}")
+    elif snapshot:
+        lines.append(f"\n审查快照：`{json.dumps(snapshot, ensure_ascii=False, sort_keys=True)}`")
 
     lines.extend(["", "## 2. 全量变动文件清单（含 Untracked 新文件）"])
     for rep in reports:
@@ -721,8 +816,10 @@ def render_markdown(
                 if cf.status in {"untracked", "added"} and cf.line_count is not None
                 else (f"，+{cf.added_lines} 行" if cf.added_lines else "")
             )
-            rename_info = f"（原 `{cf.old_path}`）" if cf.old_path else ""
-            lines.append(f"- `[{cf.status}]` `{cf.path}`{rename_info}{extra}")
+            old_names = cf.previous_paths or ([cf.old_path] if cf.old_path else [])
+            rename_info = f"（原 `{' → '.join(old_names)}`）" if old_names else ""
+            sources = f"，来源 {', '.join(cf.sources)}" if cf.sources else ""
+            lines.append(f"- `[{cf.status}]` `{cf.path}`{rename_info}{extra}{sources}")
 
     if delivery_check is not None:
         lines.extend(["", "## 3. 交接快照 `最新提测.md` 对账"])
@@ -730,6 +827,10 @@ def render_markdown(
         lines.append(f"- **结论**：{delivery_check['note']}")
         for item in delivery_check.get("unmentioned_files", []):  # type: ignore[union-attr]
             lines.append(f"  - 未在交接单提及：`{item}`")
+        for item in delivery_check.get("extra_files", []):
+            lines.append(f"  - 清单多报：`{item}`")
+        for item in delivery_check.get("status_mismatches", []):
+            lines.append(f"  - 类型不符：`{item}`")
 
     lines.extend(["", "## 4. 通用机械红线预检命中（须在工程规范审查中逐条复核）"])
     if not all_findings:
@@ -761,11 +862,14 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=["working", "range"],
+        choices=["working", "range", "module"],
         default="working",
-        help="working=未提交改动(含全量Untracked新文件)；range=基于 merge-base 的已提交区间",
+        help="working=工作区，range=提交区间，module=从各仓固定起点到当前磁盘",
     )
-    parser.add_argument("--base", default=None, help="range 模式的基线 commit/分支")
+    parser.add_argument("--base", default=None, help="range 基线或单仓 module 起始提交 SHA")
+    parser.add_argument("--plan", help="含 2.3 节逐仓基线的 03 计划")
+    parser.add_argument("--fix-record", help="读取修护单的逐仓起点，合并全部仓库与同一修护单对账")
+    parser.add_argument("--module", help="模块编号如 M1，或 整体")
     parser.add_argument("--head", default="HEAD", help="range 模式的终点 commit/分支")
     parser.add_argument("--delivery", default=None, help="可选：最新提测.md 路径，用于改动对账")
     parser.add_argument(
@@ -790,10 +894,39 @@ def main(argv: Sequence[str]) -> int:
         return 2
 
     repo_paths: List[Path] = []
-    if args.repos.strip().lower() == "auto":
+    bases = {}
+    contract = ""
+    if args.module and args.mode != "module":
+        raise ValueError("--module 仅适用于 module 模式")
+    plan_path = (workspace / args.plan).resolve() if args.plan else None
+    if args.fix_record:
+        if args.mode != "module" or args.plan or args.module or args.base or args.delivery or args.repos != "auto":
+            raise ValueError("--fix-record 只与 module 模式搭配，由同一修护单提供起点和清单")
+        record = (workspace / args.fix_record).read_text(encoding="utf-8-sig")
+        args.module = "修护"
+        args.delivery = args.fix_record
+        bases = scope_bases(plan_bases(record, fix_record=True), args.module)
+    if plan_path:
+        if args.mode != "module" or args.base or not args.module or args.repos != "auto":
+            raise ValueError("--plan 需与 --mode module --module 编号搭配，仓库和基线由计划提供")
+        text = plan_path.read_text(encoding="utf-8-sig")
+        contract = contract_digest(plan_path, text)
+        modules = plan_bases(text)
+        if args.module == "整体":
+            planned = set(re.findall(r"^\|\s*`?S\d+`?\s*\|\s*`?(M\d+)", text, re.M))
+            if planned and planned != set(modules):
+                raise ValueError("整体预检需要全部计划模块的基线")
+        bases = scope_bases(modules, args.module)
+    if bases:
+        repo_paths = [(workspace / key).resolve() for key in bases]
+        if any(repo_id(workspace, path) != key for path, key in zip(repo_paths, bases)):
+            raise ValueError("登记目录与实际仓库路径不一致")
+    elif args.repos.strip().lower() == "auto":
         if args.mode == "range" and not is_git_repo(workspace):
             print("[ERROR] 多仓工作区的 range 模式请通过 --repos 显式指定仓库列表", file=sys.stderr)
             return 2
+        if args.mode == "module" and not is_git_repo(workspace):
+            raise ValueError("多仓模块请使用 --plan 和 --module")
         repo_paths = discover_repos(workspace)
     else:
         for raw in args.repos.split(","):
@@ -803,18 +936,36 @@ def main(argv: Sequence[str]) -> int:
             p = Path(name)
             repo_paths.append(p.resolve() if p.is_absolute() else (workspace / name).resolve())
 
+    if not bases and args.mode == "module" and len(repo_paths) != 1:
+        raise ValueError("多仓模块必须逐仓登记基线")
+    if len(set(repo_paths)) != len(repo_paths):
+        raise ValueError("仓库列表重复")
     forbidden_paths = [x.strip() for x in args.forbidden_paths.split(",") if x.strip()]
 
     reports = [
         inspect_repo(
             rp,
             mode=args.mode,
-            base_ref=args.base,
+            base_ref=bases.get(repo_id(workspace, rp), args.base),
             head_ref=args.head,
             forbidden_paths=forbidden_paths,
+            name=repo_id(workspace, rp),
+            plan_path=plan_path,
         )
         for rp in repo_paths
     ]
+
+    if plan_path and contract != contract_digest(plan_path, plan_path.read_text(encoding="utf-8-sig")):
+        raise ValueError("采集期间审查依据变化，请重新预检")
+    failed = any(r.errors for r in reports)
+    snapshot = None
+    if reports and not failed:
+        scope = args.module or args.mode
+        starts = {r.repo: r.merge_base or r.base_ref or r.head_sha for r in reports}
+        heads = {r.repo: r.head_sha for r in reports}
+        dirty = {r.repo: r.worktree_digest for r in reports if r.worktree_digest}
+        snapshot = {"scope": scope, "bases": starts, "heads": heads, "dirty": dirty, "contract": contract,
+                    "fingerprint": review_fingerprint(scope, starts, heads, dirty, contract)}
 
     delivery_check: Optional[Dict[str, object]] = None
     if args.delivery:
@@ -832,15 +983,21 @@ def main(argv: Sequence[str]) -> int:
         payload = {
             "workspace": str(workspace),
             "mode": args.mode,
+            "snapshot": snapshot,
+            "fingerprint": snapshot["fingerprint"] if snapshot else None,
             "repos": [asdict(r) for r in reports],
             "delivery_check": delivery_check,
             "doc_findings": [asdict(f) for f in doc_findings],
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print(render_markdown(workspace, args.mode, reports, delivery_check, doc_findings))
-    return 0
+        print(render_markdown(workspace, args.mode, reports, delivery_check, doc_findings, snapshot))
+    return 2 if failed else 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        raise SystemExit(2)

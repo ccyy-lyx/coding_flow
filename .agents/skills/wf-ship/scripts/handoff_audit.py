@@ -2,7 +2,7 @@
 """Read-only multi-repo handoff inventory, plan ledger parser, review verdict checker, and dual sanitization audit for wf-ship.
 
 Strictly read-only:
-- Only invokes read-only git commands (rev-parse, status, rev-list, diff, merge-base).
+- Only invokes read-only git commands (rev-parse, status, rev-list, diff, merge-base, show).
 - Never mutates working tree, index, branches, or repository files.
 - Parses BOTH 03 plan ledger AND 最新审查.md verdict (通过/不通过) for readiness gating.
 - Scans BOTH changed repo files AND .docs/<模块> markdown artifacts for secrets/private IPs.
@@ -14,11 +14,16 @@ import argparse
 import datetime as dt
 import json
 import re
-import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(Path(__file__).resolve().parents[2] / "_shared"), str(Path(__file__).resolve().parent)]
+from review_scope import plan_bases, repo_id, run_git, table_rows
+from review_records import parse_review_verdict, verify_scope
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -109,20 +114,6 @@ class RepoInventory:
     errors: List[str] = field(default_factory=list)
 
 
-def run_git(repo_path: Path, args: Sequence[str]) -> Tuple[int, str, str]:
-    cmd = ["git", "-c", "core.quotepath=false", "-C", str(repo_path), *args]
-    proc = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    return proc.returncode, proc.stdout, proc.stderr
-
-
 def is_git_repo(path: Path) -> bool:
     return path.is_dir() and (path / ".git").exists()
 
@@ -167,7 +158,7 @@ def resolve_base_ref(repo_path: Path, explicit_base: Optional[str]) -> Optional[
     for ref in candidates:
         if not ref:
             continue
-        rc, _, _ = run_git(repo_path, ["rev-parse", "--verify", "--quiet", ref])
+        rc, _, _ = run_git(repo_path, ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"])
         if rc == 0:
             return ref
     return None
@@ -265,11 +256,12 @@ def scan_file_for_handoff(repo_name: str, repo_path: Path, rel: str, inv: RepoIn
     if should_skip_scan(rel) or is_test_path(rel):
         return
     full = repo_path / rel
-    if not full.is_file():
+    if not full.is_file() or full.is_symlink():
         return
     try:
         lines = full.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+    except OSError as error:
+        inv.errors.append(f"无法读取 {rel}，{error}")
         return
 
     ext = Path(rel).suffix.lower()
@@ -300,7 +292,7 @@ def inspect_repo(repo_path: Path, explicit_base: Optional[str]) -> RepoInventory
 
     rc_b, out_b, _ = run_git(repo_path, ["rev-parse", "--abbrev-ref", "HEAD"])
     branch = out_b.strip() if rc_b == 0 else "UNKNOWN"
-    rc_h, out_h, _ = run_git(repo_path, ["rev-parse", "--short", "HEAD"])
+    rc_h, out_h, _ = run_git(repo_path, ["rev-parse", "--verify", "HEAD"])
     head_sha = out_h.strip() if rc_h == 0 else "UNBORN"
 
     inv = RepoInventory(repo=repo_name, repo_path=str(repo_path), branch=branch, head_sha=head_sha)
@@ -313,16 +305,25 @@ def inspect_repo(repo_path: Path, explicit_base: Optional[str]) -> RepoInventory
 
     base_ref = resolve_base_ref(repo_path, explicit_base)
     inv.base_ref = base_ref
+    if explicit_base and not base_ref:
+        inv.errors.append("无法解析指定的交付基线")
+    if rc_h != 0:
+        inv.errors.append("缺少有效 HEAD")
     branch_files: List[str] = []
     if base_ref and head_sha != "UNBORN":
         rc_cnt, out_cnt, _ = run_git(repo_path, ["rev-list", "--count", f"{base_ref}..HEAD"])
         if rc_cnt == 0 and out_cnt.strip().isdigit():
             inv.ahead_commits = int(out_cnt.strip())
         rc_mb, out_mb, _ = run_git(repo_path, ["merge-base", base_ref, "HEAD"])
-        diff_base = out_mb.strip() if rc_mb == 0 and out_mb.strip() else base_ref
+        if rc_mb or not out_mb.strip():
+            inv.errors.append("无法确定交付比较起点")
+            return inv
+        diff_base = out_mb.strip()
         rc_d, out_d, _ = run_git(repo_path, ["diff", "--name-status", "-z", f"{diff_base}..HEAD"])
         if rc_d == 0:
             branch_files = parse_name_status_z(out_d)
+        else:
+            inv.errors.append("无法读取交付变动范围")
 
     all_changed = sorted(set(branch_files + inv.dirty_tracked + inv.dirty_untracked))
     sqls: Set[str] = set()
@@ -344,7 +345,8 @@ def inspect_repo(repo_path: Path, explicit_base: Optional[str]) -> RepoInventory
 def parse_plan_file(plan_path: Path) -> Dict[str, object]:
     if not plan_path.is_file():
         return {"exists": False, "path": str(plan_path)}
-    lines = plan_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    text = plan_path.read_text(encoding="utf-8-sig")
+    lines = text.splitlines()
     section = ""
     status_col: Optional[int] = None
     slices: List[Dict[str, str]] = []
@@ -407,9 +409,17 @@ def parse_plan_file(plan_path: Path) -> Dict[str, object]:
         if st != "已验收":
             not_accepted.append(f"{sl['id']}({st})")
 
+    groups = set()
+    for sl in slices:
+        match = re.match(r"(M\d+)(?!\d)", sl["group"].strip("`* "))
+        groups.add(match[1] if match else "未识别模块")
     return {
         "exists": True,
         "path": str(plan_path),
+        "modules": sorted(groups),
+        "baselines": plan_bases(text),
+        "quality": list(table_rows(text, "统计对象")),
+        "activities": list(table_rows(text, "活动范围")),
         "total_slices": len(slices),
         "counts": counts,
         "not_accepted": not_accepted,
@@ -418,42 +428,7 @@ def parse_plan_file(plan_path: Path) -> Dict[str, object]:
     }
 
 
-def parse_review_verdict(review_path: Path) -> Dict[str, object]:
-    if not review_path.is_file():
-        return {"exists": False, "status": "missing", "detail": "尚未触发独立审查（未找到 审查/最新审查.md）"}
-    text = review_path.read_text(encoding="utf-8", errors="replace")
-
-    verdicts: List[str] = []
-    for m in re.finditer(r"(?:轴结论|复审结论|总结论)\s*\*?\*?[：:]\s*`?(不通过|通过)`?", text):
-        verdicts.append(m.group(1))
-
-    if not verdicts:
-        # Fallback for concise summary style such as "**定向复审通过...**" or "**通过。**"
-        if re.search(r"(?:定向复审|双轴审查|总体|整体)[^。\n]{0,8}不通过|\*\*不通过\b", text):
-            verdicts.append("不通过")
-        elif re.search(r"(?:定向复审|双轴审查|总体|整体)[^。\n]{0,8}通过|\*\*通过[。.\s*]", text):
-            verdicts.append("通过")
-
-    if "不通过" in verdicts:
-        return {
-            "exists": True,
-            "status": "failed",
-            "detail": f"审查报告存在 `不通过` 结论（解析到：{', '.join(verdicts)}），上线前必须核销阻塞/重要项",
-        }
-    if verdicts and all(v == "通过" for v in verdicts):
-        return {
-            "exists": True,
-            "status": "passed",
-            "detail": f"审查报告结论为 `通过`（解析到：{', '.join(verdicts)}）",
-        }
-    return {
-        "exists": True,
-        "status": "unknown",
-        "detail": "存在 审查/最新审查.md 但未能自动解析明确 `通过/不通过` 结论，请人工核对原文",
-    }
-
-
-def inspect_module_dir(module_dir: Path) -> Dict[str, object]:
+def inspect_module_dir(module_dir: Path, plan: dict, repos: Sequence[RepoInventory]) -> Dict[str, object]:
     if not module_dir.is_dir():
         return {
             "exists": False,
@@ -470,8 +445,8 @@ def inspect_module_dir(module_dir: Path) -> Dict[str, object]:
         "03-*.md",
         "04-*.md",
         "原型/*.html",
-        "审查/最新提测.md",
-        "审查/最新审查.md",
+        "审查/*.md",
+        "审查/模块审查/*.md",
         "交接/最新交接卡.md",
     ]
     for pat in patterns:
@@ -481,16 +456,22 @@ def inspect_module_dir(module_dir: Path) -> Dict[str, object]:
                 found.append({"rel": norm_path(str(fp.relative_to(module_dir))), "mtime": mtime})
 
     review_info = parse_review_verdict(module_dir / "审查" / "最新审查.md")
+    inventory = {repo.repo: repo for repo in repos}
+    bases = plan.get("baselines", {})
+    plan_path = Path(plan["path"]) if plan.get("exists") else None
+    verify_scope(review_info, "整体", bases, inventory, plan_path)
+    module_reviews = {}
+    for group in plan.get("modules", []):
+        report = parse_review_verdict(module_dir / "审查" / "模块审查" / f"{group}.md")
+        verify_scope(report, group, bases, inventory, plan_path)
+        module_reviews[group] = report
 
     # Dual sanitization: scan all markdown docs under module_dir
     doc_secrets: List[AuditHit] = []
     for fp in sorted(module_dir.rglob("*.md")):
         if not fp.is_file():
             continue
-        try:
-            lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
+        lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
         rel = norm_path(str(fp.relative_to(module_dir)))
         doc_secrets.extend(scan_text_for_secrets(".docs", rel, lines, allow_md=True))
 
@@ -499,8 +480,115 @@ def inspect_module_dir(module_dir: Path) -> Dict[str, object]:
         "path": str(module_dir),
         "artifacts": found,
         "review": review_info,
+        "module_reviews": module_reviews,
         "doc_secret_hits": [asdict(h) for h in doc_secrets],
     }
+
+
+def union_seconds(intervals: list) -> float:
+    total = 0.0
+    last = None
+    for start, end in sorted(intervals):
+        if last is None or last < start:
+            last = start
+        if end > last:
+            total += (end - last).total_seconds()
+            last = end
+    return total
+
+
+def quality_metrics(plan: dict, module: dict) -> dict:
+    """按真实记录汇总。缺测值留空，并行时段按时间并集计算。"""
+    reviews = module.get("module_reviews", {}).values()
+    first = [report["first_pass"] for report in reviews if "first_pass" in report]
+    metrics = {
+        "模块首审样本": len(first),
+        "模块首审通过率%": round(100 * sum(first) / len(first), 2) if first else None,
+        "整体首审通过": module.get("review", {}).get("first_pass"),
+    }
+    quality = plan.get("quality", [])
+    groups = set(plan.get("modules", []))
+    subjects = [row["统计对象"] for row in quality]
+    complete = bool(groups) and set(subjects) == groups | {"整体"} and len(subjects) == len(groups) + 1
+    metrics["质量记录齐全且无重复"] = complete
+    for key in ("首审缺陷", "设计提前发现", "开发后设计遗漏", "测试后缺陷", "重复缺陷", "返工轮次"):
+        values = [row.get(key, "") for row in quality]
+        metrics[key] = sum(map(int, values)) if complete and all(v.isdecimal() for v in values) else None
+    rounds = [row.get("返工轮次", "") for row in quality if row["统计对象"] in groups]
+    metrics["模块平均返工轮次"] = None
+    if complete and all(value.isdecimal() for value in rounds):
+        metrics["模块平均返工轮次"] = round(sum(map(int, rounds)) / len(groups), 2)
+    intervals = {}
+    timeline = []
+    costs = {}
+    usage = {}
+    skipped = 0
+    for row in plan.get("activities", []):
+        model = row.get("模型")
+        if model and model != "—":
+            for key in ("输入量", "输出量"):
+                if row.get(key, "").isdecimal():
+                    counts = usage.setdefault(model, {})
+                    counts[key] = counts.get(key, 0) + int(row[key])
+        currency = row.get("币种")
+        if currency and currency != "—":
+            try:
+                value = Decimal(row.get("费用", ""))
+                if value.is_finite() and value >= 0:
+                    costs[currency] = costs.get(currency, Decimal(0)) + value
+            except InvalidOperation:
+                pass
+        try:
+            start, end = (dt.datetime.fromisoformat(row[key].replace("Z", "+00:00")) for key in ("开始", "结束"))
+            if not start.tzinfo or not end.tzinfo or end < start or not row.get("活动"):
+                raise ValueError
+        except (KeyError, ValueError):
+            skipped += 1
+            continue
+        timeline.append((start, end))
+        intervals.setdefault(row["活动"], []).append((start, end))
+        if row.get("新增检查") == "是":
+            intervals.setdefault("新增检查", []).append((start, end))
+    elapsed = (max(b for _, b in timeline) - min(a for a, _ in timeline)).total_seconds() if timeline else None
+    durations = {key: union_seconds(values) for key, values in intervals.items()}
+    metrics.update({
+        "记录跨度秒": elapsed, "活动耗时秒": durations, "无效时段": skipped,
+        "返工占比%": round(durations["返工"] * 100 / elapsed, 2) if elapsed and "返工" in durations else None,
+        "实测模型用量": usage or None, "已记录费用": {key: str(value) for key, value in costs.items()} or None,
+    })
+    return metrics
+
+
+def readiness_warnings(repos: Sequence[RepoInventory], plan_info: dict, mod_info: dict) -> List[str]:
+    warnings = []
+    if not repos:
+        warnings.append("未采集到仓库")
+    for repo in repos:
+        warnings.extend(f"{repo.repo} 采集错误 {error}" for error in repo.errors)
+        if repo.dirty_tracked or repo.dirty_untracked:
+            warnings.append(f"仓库 `{repo.repo}` 存在未提交改动")
+        if repo.secret_hits:
+            warnings.append(f"仓库 `{repo.repo}` 有 {len(repo.secret_hits)} 条脱敏告警")
+    if not plan_info.get("total_slices"):
+        warnings.append("缺少可核实的 03 切片账本")
+    if plan_info.get("not_accepted"):
+        warnings.append("尚未验收 " + ", ".join(plan_info["not_accepted"]))
+    if set(plan_info.get("modules", [])) != set(plan_info.get("baselines", {})):
+        warnings.append("模块与逐仓基线不匹配，旧计划请补核起始提交")
+    for change in plan_info.get("sec5_changes", []):
+        if "待拍板" in change["status"]:
+            warnings.append(f"{change['slice']} 尚有待拍板事项")
+    if not mod_info.get("exists"):
+        warnings.append("缺少交付目录及审查记录")
+    else:
+        if plan_info.get("exists") and Path(plan_info["path"]).parent != Path(mod_info["path"]):
+            warnings.append("计划与审查材料分属不同目录，请核实交付范围")
+        for scope, report in {**mod_info["module_reviews"], "整体": mod_info["review"]}.items():
+            if report["status"] != "passed" or report.get("legacy"):
+                warnings.append(f"{scope} 审查待处理，{report['detail']}")
+        if mod_info["doc_secret_hits"]:
+            warnings.append("交付文档有脱敏告警")
+    return warnings
 
 
 def render_markdown(
@@ -508,6 +596,8 @@ def render_markdown(
     repos: Sequence[RepoInventory],
     plan_info: Optional[Dict[str, object]],
     mod_info: Optional[Dict[str, object]],
+    warnings: List[str],
+    metrics: dict,
 ) -> str:
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines: List[str] = [
@@ -516,33 +606,6 @@ def render_markdown(
         f"- **扫描时间**：`{now_str}`",
         f"- **工作区**：`{workspace}`（严格只读，未修改任何 Git 或源码状态）",
     ]
-
-    warnings: List[str] = []
-    for r in repos:
-        if r.dirty_tracked or r.dirty_untracked:
-            warnings.append(
-                f"仓库 `{r.repo}` 存在未提交改动（已跟踪 {len(r.dirty_tracked)} / 未跟踪 {len(r.dirty_untracked)}）"
-            )
-        if r.secret_hits:
-            warnings.append(f"仓库 `{r.repo}` 源码/配置检出 {len(r.secret_hits)} 条脱敏告警，交付前须清理")
-    if plan_info and plan_info.get("exists"):
-        na = plan_info.get("not_accepted", [])
-        if na:
-            warnings.append(f"`03` 计划尚有 {len(na)} 个切片未达到 `已验收`：{', '.join(na)}")  # type: ignore[arg-type]
-        c5 = plan_info.get("sec5_changes_count", 0)
-        if c5:
-            warnings.append(f"`03` 第 5 节存在 {c5} 条变更登记，须核查是否已回写 `01`/`02`")
-    if mod_info and mod_info.get("exists"):
-        rev = mod_info.get("review", {})
-        if isinstance(rev, dict):
-            rst = rev.get("status")
-            if rst == "failed":
-                warnings.append(f"独立审查未通过：{rev.get('detail')}")
-            elif rst == "unknown":
-                warnings.append(f"独立审查结论待核：{rev.get('detail')}")
-        doc_sec = mod_info.get("doc_secret_hits", [])
-        if doc_sec:
-            warnings.append(f"`.docs` 文档目录检出 {len(doc_sec)} 条脱敏告警，交付前须清理")  # type: ignore[arg-type]
 
     lines.extend(["", "## 1. 模式 A 收官就绪预警"])
     if not warnings:
@@ -598,6 +661,8 @@ def render_markdown(
             rev = mod_info.get("review", {})
             if isinstance(rev, dict):
                 lines.append(f"- **独立审查状态（`审查/最新审查.md`）**：{rev.get('detail')}")
+            for group, report in mod_info["module_reviews"].items():
+                lines.append(f"- {group} {report['detail']}")
             arts = mod_info.get("artifacts", [])
             for a in arts:  # type: ignore[union-attr]
                 lines.append(f"- `{a['rel']}`（更新时间：`{a['mtime']}`）")
@@ -631,6 +696,9 @@ def render_markdown(
             snip = h.snippet.replace("|", "\\|").replace("`", "'")
             lines.append(f"| `{h.repo}:{h.file}:{h.line}` | {h.message} | `{snip}` |")
 
+    lines.extend(["", "## 7. 本次质量与耗时统计", ""])
+    for key, value in metrics.items():
+        lines.append(f"- {key} {json.dumps(value, ensure_ascii=False) if value is not None else '未采集'}")
     return "\n".join(lines) + "\n"
 
 
@@ -673,17 +741,32 @@ def main(argv: Sequence[str]) -> int:
             rp = Path(name)
             repo_paths.append(rp.resolve() if rp.is_absolute() else (workspace / name).resolve())
 
-    repos = [inspect_repo(rp, args.base) for rp in repo_paths]
-
-    plan_info = None
-    if args.plan:
-        pp = Path(args.plan)
-        plan_info = parse_plan_file(pp.resolve() if pp.is_absolute() else (workspace / pp).resolve())
-
-    mod_info = None
-    if args.module_dir:
-        mp = Path(args.module_dir)
-        mod_info = inspect_module_dir(mp.resolve() if mp.is_absolute() else (workspace / mp).resolve())
+    plan_path = (workspace / args.plan).resolve() if args.plan else None
+    module_dir = (workspace / args.module_dir).resolve() if args.module_dir else None
+    if plan_path and not module_dir:
+        module_dir = plan_path.parent
+    if module_dir and not plan_path:
+        plans = list(module_dir.glob("03-*.md"))
+        if len(plans) == 1:
+            plan_path = plans[0]
+    plan_info = parse_plan_file(plan_path) if plan_path else None
+    starts = {}
+    for bases in (plan_info or {}).get("baselines", {}).values():
+        for key, base in bases.items():
+            starts.setdefault(key, base)
+    if args.repos.strip().lower() == "auto" and starts:
+        repo_paths = [(workspace / key).resolve() for key in starts]
+        if any(repo_id(workspace, path) != key for path, key in zip(repo_paths, starts)):
+            raise ValueError("登记目录与实际仓库路径不一致")
+    repos = []
+    for path in repo_paths:
+        name = repo_id(workspace, path)
+        inventory = inspect_repo(path, starts.get(name, args.base))
+        inventory.repo = name
+        repos.append(inventory)
+    mod_info = inspect_module_dir(module_dir, plan_info or {}, repos) if module_dir else None
+    warnings = readiness_warnings(repos, plan_info or {}, mod_info or {})
+    metrics = quality_metrics(plan_info or {}, mod_info or {})
 
     if args.as_json:
         print(json.dumps({
@@ -691,11 +774,18 @@ def main(argv: Sequence[str]) -> int:
             "repos": [asdict(r) for r in repos],
             "plan": plan_info,
             "module_dir": mod_info,
+            "ready": not warnings,
+            "warnings": warnings,
+            "metrics": metrics,
         }, ensure_ascii=False, indent=2))
     else:
-        print(render_markdown(workspace, repos, plan_info, mod_info))
-    return 0
+        print(render_markdown(workspace, repos, plan_info, mod_info, warnings, metrics))
+    return 2 if any(repo.errors for repo in repos) else 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        raise SystemExit(2)
