@@ -110,8 +110,74 @@ def digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def review_fingerprint(scope: str, bases: Dict[str, str], heads: Dict[str, str], dirty: Dict[str, str], contract: str) -> str:
-    return digest([scope, bases, heads, dirty, contract])
+def recorded_value(value: object) -> bool:
+    return (isinstance(value, str) and bool(value.strip()) and not re.search(r"〈[^〉]*〉|<[^>]*>", value)
+            and value.strip().lower() not in {"—", "-", "无", "待定", "待确认", "未选择", "未指定", "未提供",
+                                              "无依据", "待补", "未知", "n/a", "null", "none", "unknown", "tbd"})
+
+
+def auto_review_policy(text: str) -> Optional[dict]:
+    """只有新 auto 批次在 03 文首登记选择。旧计划和 step 保留原审查协议。"""
+    header = re.split(r"^#{2,3} ", text, maxsplit=1, flags=re.M)[0]
+    header = re.sub(r"^```.*?(?:^```[^\n]*|\Z)", "", header, flags=re.S | re.M)
+    entries = re.findall(r"^auto_code_review[：:][ \t]*(.*)$", header, re.M)
+    if not entries:
+        return None
+    modes = re.findall(r"^>\s*\*\*已确认执行模式\*\*[：:]\s*`?(step|auto)\b", header, re.M)
+    if modes != ["auto"] or len(entries) != 1:
+        raise ValueError("代码审查选项只能在本批唯一的 auto 计划文首登记")
+    policy = json.loads(entries[0])
+    if not isinstance(policy, dict) or policy.get("choice") not in ("skip", "quick", "standard", "strict"):
+        raise ValueError("新 auto 批次尚无有效选择，须在启动入口取得用户明确选择")
+    if not all(recorded_value(policy.get(key)) for key in ("batch", "source", "quote")):
+        raise ValueError("缺少批次标识、可追溯的用户消息来源或选择原话")
+    # 可机械对照的直接选项；自由表述的语义与来源须由执行者回查原消息。
+    answer = policy["quote"].strip(" \t。.!！").lower()
+    options = {"跳过": "skip", "快速": "quick", "标准": "standard", "严格": "strict", "按推荐": "standard",
+               "按你推荐的来": "standard", "1": "skip", "2": "quick", "3": "standard", "4": "strict"}
+    if answer in ("auto", "继续", "好", "可以", "默认", "按默认", "随便", "尽快"):
+        raise ValueError("仅确认模式、进度或默认值不能作为本批选档依据")
+    selected = options.get(answer, answer)
+    if selected in ("skip", "quick", "standard", "strict") and selected != policy["choice"]:
+        raise ValueError("用户选择原话与登记档位不一致")
+    if policy["choice"] == "skip" and selected != "skip":
+        # 整句匹配直接选项或明确的审查决定，避免从否定、假设和其他事项中截取“跳过”。
+        review = r"(?:独立)?(?:代码)?(?:审查|评审|审核|复核)"
+        batch = r"(?:(?:本批次?|本轮|本次|这批|这次)\s*)?"
+        select = r"(?:我\s*)?(?:选(?:择)?\s*)?"
+        answers = (
+            rf"{batch}{select}(?:第?(?:1|一)(?:项|档)?|跳过(?:{review})?|免审)",
+            rf"{batch}{review}\s*(?:选择|选|为|[：:])?\s*跳过",
+            rf"{batch}(?:不做|不进行|无需|免去){review}",
+            r"(?:please )?(?:skip|waive|omit) (?:the )?(?:independent )?(?:code )?review",
+        )
+        if not any(re.fullmatch(form, answer) for form in answers):
+            raise ValueError("跳过须有明确的本题选项或完整代码审查决定，请核对所引用户原话")
+    if type(policy.get("version")) is not int or policy["version"] < 1:
+        raise ValueError("代码审查批次版本须为正整数")
+    modules = policy.get("modules")
+    planned = set(re.findall(r"^\|\s*`?S\d+`?\s*\|\s*`?(M\d+)", text, re.M))
+    if (not isinstance(modules, list) or not modules
+            or not all(isinstance(m, str) and re.fullmatch(r"M\d+", m) for m in modules)
+            or len(modules) != len(set(modules)) or set(modules) != planned):
+        raise ValueError("代码审查批次范围与切片账本不一致")
+    return policy
+
+
+def delivery_scope_text(text: str) -> str:
+    """取实际对账的改动清单，允许后续补写提测状态、审查轮次及验收结果。"""
+    text = re.sub(r"^\s*```.*?^\s*```[^\n]*", "", text, flags=re.M | re.S)
+    section = re.search(r"^### [45]\. [^\n]*改动清单.*?(?=^#{1,3} |\Z)", text, re.M | re.S)
+    return (section.group() if section else text).strip()
+
+
+def review_fingerprint(scope: str, bases: Dict[str, str], heads: Dict[str, str], dirty: Dict[str, str],
+                       contract: str, policy: Optional[dict] = None, delivery_matched: Optional[bool] = None,
+                       delivery_digest: Optional[str] = None) -> str:
+    fields = [scope, bases, heads, dirty, contract]
+    if policy is not None:
+        fields.extend([policy, delivery_matched, delivery_digest])
+    return digest(fields)
 
 
 def is_review_output(path: Path, plan: Optional[Path]) -> bool:

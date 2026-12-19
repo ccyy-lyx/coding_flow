@@ -23,8 +23,8 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "_shared"))
-from review_scope import (contract_digest, git_output, plan_bases, repo_id, review_fingerprint, run_git,
-                          scope_bases, validate_base, worktree_digest)
+from review_scope import (auto_review_policy, contract_digest, delivery_scope_text, digest, git_output, plan_bases,
+                          repo_id, review_fingerprint, run_git, scope_bases, validate_base, worktree_digest)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -682,10 +682,6 @@ def delivery_paths(text: str, reports: Sequence[RepoReport]) -> Tuple[Dict[str, 
     conflicts = []
     default = reports[0].repo if len(reports) == 1 else ""
     current = default
-    text = re.sub(r"^\s*```.*?^\s*```[^\n]*", "", text, flags=re.M | re.S)
-    section = re.search(r"^### [45]\. [^\n]*改动清单.*?(?=^#{1,3} |\Z)", text, re.M | re.S)
-    if section:
-        text = section.group()
     labels = {"新增": "added", "修改": "modified", "删除": "deleted", "重命名": "renamed",
               "移动": "renamed", "还原": "reverted", "未跟踪": "untracked"}
     for line in text.replace("\\", "/").splitlines():
@@ -732,7 +728,8 @@ def cross_check_delivery(
 ) -> Dict[str, object]:
     exists = delivery_path.is_file()
     text = delivery_path.read_text(encoding="utf-8-sig") if exists else ""
-    declared, renames, mismatches = delivery_paths(text, reports)
+    manifest = delivery_scope_text(text)
+    declared, renames, mismatches = delivery_paths(manifest, reports)
     actual = {}
     expected_renames = Counter()
     for rep in reports:
@@ -757,6 +754,7 @@ def cross_check_delivery(
         "unmentioned_files": missing,
         "extra_files": extra,
         "status_mismatches": mismatches,
+        "manifest_digest": digest(manifest) if exists else None,
         "matched": exists and not missing and not extra and not mismatches,
         "note": f"漏报 {len(missing)} 项，多报 {len(extra)} 项，类型不符 {len(mismatches)} 项" if exists else "未找到提测清单",
     }
@@ -832,9 +830,11 @@ def render_markdown(
         for item in delivery_check.get("status_mismatches", []):
             lines.append(f"  - 类型不符：`{item}`")
 
-    lines.extend(["", "## 4. 通用机械红线预检命中（须在工程规范审查中逐条复核）"])
+    unreviewed = (snapshot or {}).get("auto_code_review", {}).get("choice") == "skip"
+    reviewer = "执行者自检" if unreviewed else "工程规范审查"
+    lines.extend(["", f"## 4. 通用机械红线预检命中（须在{reviewer}中逐条复核）"])
     if not all_findings:
-        lines.append("- 无机械红线命中（仍须完成双轴语义审查与项目基线红线核验）。")
+        lines.append("- 无机械红线命中。按本批约定完成项目基线与风险要求的核验。")
     else:
         lines.append("")
         lines.append("| 级别 | 规则编号 | 定位（repo:file:line） | 说明 | 代码片段 |")
@@ -896,6 +896,7 @@ def main(argv: Sequence[str]) -> int:
     repo_paths: List[Path] = []
     bases = {}
     contract = ""
+    policy = None
     if args.module and args.mode != "module":
         raise ValueError("--module 仅适用于 module 模式")
     plan_path = (workspace / args.plan).resolve() if args.plan else None
@@ -910,6 +911,9 @@ def main(argv: Sequence[str]) -> int:
         if args.mode != "module" or args.base or not args.module or args.repos != "auto":
             raise ValueError("--plan 需与 --mode module --module 编号搭配，仓库和基线由计划提供")
         text = plan_path.read_text(encoding="utf-8-sig")
+        policy = auto_review_policy(text)
+        if policy and args.module != "整体" and args.module not in policy["modules"]:
+            raise ValueError("模块超出本次 auto 代码审查批次")
         contract = contract_digest(plan_path, text)
         modules = plan_bases(text)
         if args.module == "整体":
@@ -958,20 +962,24 @@ def main(argv: Sequence[str]) -> int:
     if plan_path and contract != contract_digest(plan_path, plan_path.read_text(encoding="utf-8-sig")):
         raise ValueError("采集期间审查依据变化，请重新预检")
     failed = any(r.errors for r in reports)
+    delivery_check: Optional[Dict[str, object]] = None
+    if args.delivery:
+        dp = Path(args.delivery)
+        delivery_path = dp.resolve() if dp.is_absolute() else (workspace / dp).resolve()
+        delivery_check = cross_check_delivery(delivery_path, reports)
+
     snapshot = None
     if reports and not failed:
         scope = args.module or args.mode
         starts = {r.repo: r.merge_base or r.base_ref or r.head_sha for r in reports}
         heads = {r.repo: r.head_sha for r in reports}
         dirty = {r.repo: r.worktree_digest for r in reports if r.worktree_digest}
+        matched = delivery_check["matched"] if delivery_check is not None else None
+        manifest = delivery_check["manifest_digest"] if delivery_check is not None else None
         snapshot = {"scope": scope, "bases": starts, "heads": heads, "dirty": dirty, "contract": contract,
-                    "fingerprint": review_fingerprint(scope, starts, heads, dirty, contract)}
-
-    delivery_check: Optional[Dict[str, object]] = None
-    if args.delivery:
-        dp = Path(args.delivery)
-        delivery_path = dp.resolve() if dp.is_absolute() else (workspace / dp).resolve()
-        delivery_check = cross_check_delivery(delivery_path, reports)
+                    "fingerprint": review_fingerprint(scope, starts, heads, dirty, contract, policy, matched, manifest)}
+        if policy is not None:
+            snapshot.update(auto_code_review=policy, delivery_matched=matched, delivery_digest=manifest)
 
     doc_findings: List[Finding] = []
     if args.scan_docs:

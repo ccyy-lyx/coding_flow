@@ -419,13 +419,207 @@ class ReviewScopeTests(unittest.TestCase):
     def audit(self) -> dict:
         return self.collect("--plan", str(self.plan), "--module-dir", str(self.docs), script=HANDOFF_SCRIPT)
 
-    def snapshot(self, scope: str) -> str:
-        data = self.collect("--mode", "module", "--plan", str(self.plan), "--module", scope)
+    def snapshot(self, scope: str, *args: str) -> str:
+        data = self.collect("--mode", "module", "--plan", str(self.plan), "--module", scope, *args)
         return "审查快照：`" + json.dumps(data["snapshot"], ensure_ascii=False) + "`\n"
 
     def full_review(self, scope: str) -> str:
         return ("## 第 1 轮 完整审查\n" + self.snapshot(scope) + "待核销：无\n"
                 "## 业务契约审查\n- **轴结论**：`通过`\n## 工程规范审查\n- **轴结论**：`通过`\n")
+
+    def auto_plan(self, choice: str, mode: str = "auto", **updates: object) -> dict:
+        self.write_plan()
+        policy = {"batch": "B1", "version": 1, "modules": ["M1"], "choice": choice,
+                  "source": "conversation-17#user-4", "quote": choice}
+        policy.update(updates)
+        ledger = self.plan.read_text(encoding="utf-8")
+        self.plan.write_text(f"> **已确认执行模式**：`{mode}`\nauto_code_review: " +
+                             json.dumps(policy, ensure_ascii=False) + "\n" + ledger, encoding="utf-8")
+        return policy
+
+    def batch_report(self, scope: str, skip: bool = False, *,
+                     delivery_text: str = "本轮自查、切片与风险场景实测结果，整批回归记录。\n") -> str:
+        delivery = self.reviews / "最新提测.md"
+        delivery.write_text(delivery_text, encoding="utf-8")
+        snapshot = self.snapshot(scope, "--delivery", str(delivery))
+        if skip:
+            keys = ["自检", "逐片验证", "风险专项"]
+            if scope == "整体":
+                keys.append("全量回归")
+            evidence = {key: "审查/最新提测.md" for key in keys}
+            return ("## 第 1 轮 未审提测\n" + snapshot + "待核销：无\n提测证据：`" +
+                    json.dumps(evidence, ensure_ascii=False) + "`\n")
+        return ("## 第 1 轮 完整审查\n" + snapshot + f"业务派发：{scope}-contract\n工程派发：{scope}-engineering\n"
+                "待核销：无\n## 业务契约审查\n轴结论：通过\n## 工程规范审查\n轴结论：通过\n")
+
+    def test_auto_levels_require_independent_axes_in_each_scope(self) -> None:
+        module, overall = self.reviews / "模块审查/M1.md", self.reviews / "最新审查.md"
+        for choice in ("quick", "standard", "strict"):
+            with self.subTest(choice=choice):
+                policy = self.auto_plan(choice)
+                reports = {p: self.batch_report(scope) for p, scope in ((module, "M1"), (overall, "整体"))}
+                for path, body in reports.items():
+                    path.write_text(body, encoding="utf-8")
+                data = self.audit()
+                self.assertTrue(data["ready"] and data["release_ready"] and data["test_ready"], data["warnings"])
+                self.assertEqual(data["module_dir"]["review"]["snapshot"]["auto_code_review"], policy)
+                for path, body in reports.items():
+                    path.write_text(body.split("## 工程规范审查")[0], encoding="utf-8")
+                    self.assertFalse(self.audit()["test_ready"])
+                    path.write_text(body, encoding="utf-8")
+                overall.write_text(reports[overall].replace("整体-engineering", "整体-contract"), encoding="utf-8")
+                self.assertFalse(self.audit()["ready"])
+
+    def test_auto_skip_binds_user_scope_and_version_only_for_human_testing(self) -> None:
+        policy = self.auto_plan("skip")
+        module, overall = self.reviews / "模块审查/M1.md", self.reviews / "最新审查.md"
+        mod_record, all_record = self.batch_report("M1", True), self.batch_report("整体", True)
+        overall.write_text(all_record, encoding="utf-8")
+        self.assertEqual(self.audit()["module_dir"]["module_reviews"]["M1"]["status"], "missing")
+        module.write_text(mod_record, encoding="utf-8")
+        self.plan.write_text(self.plan.read_text(encoding="utf-8").replace("已验收", "待人工测试"), encoding="utf-8")
+        data = self.audit()
+        self.assertTrue(data["test_ready"], data["test_warnings"])
+        self.assertFalse(data["ready"] or data["release_ready"])
+        self.assertEqual(data["module_dir"]["review"]["status"], "skipped")
+        self.assertEqual(data["metrics"]["模块首审样本"], 0)
+        self.assertIsNone(data["metrics"]["整体首审通过"])
+        # 续跑与验收只变动态账本，同一授权与版本可以重读，人工验收也不能替代独立通过。
+        self.auto_plan("skip")
+        resumed = self.audit()
+        self.assertTrue(resumed["test_ready"])
+        self.assertFalse(resumed["release_ready"])
+        self.assertEqual(resumed["module_dir"]["module_reviews"]["M1"]["snapshot"]["auto_code_review"], policy)
+        for invalid in (all_record.replace("全量回归", "缺少回归"),
+                        all_record.replace("审查/最新提测.md", "证据/不存在.md"), all_record + "轴结论：通过\n",
+                        all_record.replace("待核销：无", "待核销：B1"), mod_record):
+            overall.write_text(invalid, encoding="utf-8")
+            self.assertFalse(self.audit()["test_ready"])
+        overall.write_text(all_record, encoding="utf-8")
+        self.auto_plan("skip", version=2)
+        self.assertEqual(self.audit()["module_dir"]["review"]["status"], "stale")
+        self.auto_plan("skip")
+        (self.repo / "src/index.py").write_text("later\n", encoding="utf-8")
+        self.assertEqual(self.audit()["module_dir"]["review"]["status"], "stale")
+
+    def test_skip_cannot_replace_failed_or_legacy_review(self) -> None:
+        self.auto_plan("skip")
+        overall = self.reviews / "最新审查.md"
+        skip = self.batch_report("整体", True)
+        failed = self.batch_report("整体").replace("轴结论：通过", "轴结论：不通过", 1).replace("待核销：无", "待核销：B1")
+        legacy_failed = failed[failed.index("## 业务契约"):]
+        for body in (failed, failed + skip.replace("第 1 轮", "第 2 轮"), legacy_failed + skip):
+            overall.write_text(body, encoding="utf-8")
+            data = self.audit()
+            self.assertEqual(data["module_dir"]["review"]["status"], "failed")
+            self.assertFalse(data["test_ready"])
+        overall.write_text(skip, encoding="utf-8")
+        self.write_plan()
+        self.assertFalse(self.audit()["test_ready"])
+        self.assertNotEqual(self.audit()["module_dir"]["review"]["status"], "skipped")
+
+    def test_auto_invalid_policy_never_authorizes_skip(self) -> None:
+        self.auto_plan("skip")
+        (self.reviews / "模块审查/M1.md").write_text(self.batch_report("M1", True), encoding="utf-8")
+        (self.reviews / "最新审查.md").write_text(self.batch_report("整体", True), encoding="utf-8")
+        for choice, updates in (("", {}), ("fastest", {}), ("skip", {"source": ""}), ("skip", {"quote": "待确认"}),
+                                ("skip", {"quote": "auto"}), ("skip", {"quote": "按你推荐的来"}),
+                                ("skip", {"modules": ["M2"]}), ("skip", {"version": 0}), ("skip", {"mode": "step"})):
+            with self.subTest(choice=choice, updates=updates):
+                self.auto_plan(choice, **updates)
+                data = self.audit()
+                self.assertTrue(data["plan"]["auto_code_review_error"])
+                self.assertFalse(data["test_ready"] or data["ready"])
+        self.write_plan()
+        self.plan.write_text("> **已确认执行模式**：`auto`\n" + self.plan.read_text(encoding="utf-8"), encoding="utf-8")
+        data = self.audit()
+        self.assertIsNone(data["plan"]["auto_code_review_error"])
+        self.assertIsNone(data["plan"]["auto_code_review"])
+        self.assertFalse(data["test_ready"])
+
+    def test_auto_targeted_review_preserves_batch_dispatches_and_open_issues(self) -> None:
+        self.auto_plan("standard", quote="3")
+        module, overall = self.reviews / "模块审查/M1.md", self.reviews / "最新审查.md"
+        module.write_text(self.batch_report("M1"), encoding="utf-8")
+        original = self.batch_report("整体").replace("轴结论：通过", "轴结论：不通过", 1).replace("待核销：无", "待核销：B1")
+        snap = self.snapshot("整体", "--delivery", str(self.reviews / "最新提测.md"))
+        followup = "## 第 2 轮 定向复审\n" + snap + "关联轮次：1\n已核销：B1\n待核销：无\n复审结论：通过\n"
+        overall.write_text(original + followup, encoding="utf-8")
+        data = self.audit()
+        self.assertTrue(data["ready"], data["warnings"])
+        self.assertFalse(data["module_dir"]["review"]["first_pass"])
+        overall.write_text(original.replace("整体-contract", "M1-contract") + followup, encoding="utf-8")
+        self.assertFalse(self.audit()["test_ready"])
+        overall.write_text(original + followup.replace("已核销：B1", "已核销：无"), encoding="utf-8")
+        self.assertFalse(self.audit()["test_ready"])
+        self.auto_plan("quick")
+        new_snapshot = self.snapshot("整体", "--delivery", str(self.reviews / "最新提测.md"))
+        overall.write_text(original + followup.replace(snap, new_snapshot), encoding="utf-8")
+        self.assertEqual(self.audit()["module_dir"]["review"]["status"], "unknown")
+
+    def test_skip_requires_an_unambiguous_code_review_decision(self) -> None:
+        for quote in ("跳过演示，代码审查选严格", "不确定要不要跳过代码审查", "不建议跳过代码审查",
+                      "跳过代码审查吗？", "如果赶时间就跳过代码审查", "暂时不要跳过代码审查",
+                      "don't waive code review", "skip the demo; use strict code review"):
+            with self.subTest(quote=quote):
+                self.auto_plan("skip", quote=quote)
+                result = self.audit()
+                self.assertTrue(result["plan"]["auto_code_review_error"], quote)
+                self.assertIsNone(result["plan"]["auto_code_review"])
+        for quote in ("1", "我选第一项", "跳过", "本批跳过独立代码审查", "独立代码审查选跳过",
+                      "本次不做独立代码审查", "Skip the independent code review."):
+            with self.subTest(quote=quote):
+                policy = self.auto_plan("skip", quote=quote)
+                self.assertEqual(self.audit()["plan"]["auto_code_review"], policy)
+
+    def test_overall_delivery_digest_detects_replacement_and_allows_status_updates(self) -> None:
+        (self.repo / "src/index.py").write_text("changed\n", encoding="utf-8")
+        self.git("commit", "-am", "fixture change")
+        delivery = self.reviews / "最新提测.md"
+        content = ("# 本轮提测（待审查）\n\n### 4. 仓库与改动清单\n- [修改] `server:src/index.py`\n"
+                   "\n### 5. 新鲜验证证据\n本轮按计划执行切片、风险专项及整批回归。\n")
+        for choice in ("standard", "skip"):
+            with self.subTest(choice=choice):
+                self.auto_plan(choice)
+                skip = choice == "skip"
+                for scope, path in (("M1", self.reviews / "模块审查/M1.md"), ("整体", self.reviews / "最新审查.md")):
+                    path.write_text(self.batch_report(scope, skip, delivery_text=content), encoding="utf-8")
+                original = self.audit()
+                self.assertTrue(original["test_ready"], original["test_warnings"])
+                snapshot = original["module_dir"]["review"]["snapshot"]
+                self.assertTrue(snapshot["delivery_matched"])
+                self.assertRegex(snapshot["delivery_digest"], r"^[0-9a-f]{64}$")
+                updated = content.replace("待审查", "待人工测试")
+                delivery.write_text(updated, encoding="utf-8")
+                after_status = self.audit()
+                self.assertTrue(after_status["test_ready"], after_status["test_warnings"])
+                self.assertEqual(after_status["release_ready"], not skip)
+                self.assertEqual(self.snapshot("整体", "--delivery", str(delivery)),
+                                 "审查快照：`" + json.dumps(snapshot, ensure_ascii=False) + "`\n")
+                delivery.write_text(updated.replace("server:src/index.py", "server:other.py"), encoding="utf-8")
+                replaced = self.audit()
+                self.assertEqual(replaced["module_dir"]["review"]["status"], "stale")
+                self.assertFalse(replaced["test_ready"] or replaced["release_ready"])
+                self.assertEqual(replaced["module_dir"]["module_reviews"]["M1"]["status"], "skipped" if skip else "passed")
+
+    def test_skip_still_requires_matching_delivery_and_resolved_plan_ledger(self) -> None:
+        self.auto_plan("skip", quote="本批跳过独立代码审查")
+        module, overall = self.reviews / "模块审查/M1.md", self.reviews / "最新审查.md"
+        module.write_text(self.batch_report("M1", True), encoding="utf-8")
+        record = self.batch_report("整体", True)
+        matched = self.snapshot("整体", "--delivery", str(self.reviews / "最新提测.md"))
+        (self.reviews / "最新提测.md").write_text("- [修改] `server:incorrect.py`\n", encoding="utf-8")
+        for snap in (self.snapshot("整体"), self.snapshot("整体", "--delivery", str(self.reviews / "最新提测.md"))):
+            overall.write_text(record.replace(matched, snap), encoding="utf-8")
+            self.assertFalse(self.audit()["test_ready"])
+        overall.write_text(self.batch_report("整体", True), encoding="utf-8")
+        with self.plan.open("a", encoding="utf-8") as stream:
+            stream.write("\n| 问题编号 | 最近实测证据 | 解决状态或停机原因 |\n| B-2 | 日志 | 未核销 |\n")
+        data = self.audit()
+        self.assertIn("B-2", data["plan"]["open_review_items"])
+        self.assertFalse(data["test_ready"])
+        self.plan.write_text(self.plan.read_text(encoding="utf-8").replace("未核销 |", "已核销 |"), encoding="utf-8")
+        self.assertTrue(self.audit()["test_ready"])
 
     def test_audit_requires_distinct_axes_and_current_version(self) -> None:
         self.write_plan()

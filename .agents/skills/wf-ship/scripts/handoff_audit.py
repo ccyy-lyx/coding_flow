@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(Path(__file__).resolve().parents[2] / "_shared"), str(Path(__file__).resolve().parent)]
-from review_scope import plan_bases, repo_id, run_git, table_rows
+from review_scope import auto_review_policy, plan_bases, recorded_value, repo_id, run_git, table_rows
 from review_records import parse_review_verdict, verify_scope
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -413,11 +413,30 @@ def parse_plan_file(plan_path: Path) -> Dict[str, object]:
     for sl in slices:
         match = re.match(r"(M\d+)(?!\d)", sl["group"].strip("`* "))
         groups.add(match[1] if match else "未识别模块")
+    policy = None
+    policy_error = None
+    try:
+        policy = auto_review_policy(text)
+    except ValueError as error:
+        policy_error = str(error)
+    open_items = []
+    if policy and policy["choice"] == "skip":
+        for row in table_rows(text, "问题编号"):
+            state = row.get("解决状态或停机原因")
+            if state is not None and recorded_value(row["问题编号"]):
+                if not state.startswith(("已解决", "已核销")) or not recorded_value(row.get("最近实测证据")):
+                    open_items.append(row["问题编号"])
+        for row in table_rows(text, "模块"):
+            if "不通过" in row.get("结论与指纹", ""):
+                open_items.append(f"{row['模块']} 的当前审查索引不通过")
     return {
         "exists": True,
         "path": str(plan_path),
         "modules": sorted(groups),
         "baselines": plan_bases(text),
+        "auto_code_review": policy,
+        "auto_code_review_error": policy_error,
+        "open_review_items": open_items,
         "quality": list(table_rows(text, "统计对象")),
         "activities": list(table_rows(text, "活动范围")),
         "total_slices": len(slices),
@@ -459,11 +478,12 @@ def inspect_module_dir(module_dir: Path, plan: dict, repos: Sequence[RepoInvento
     inventory = {repo.repo: repo for repo in repos}
     bases = plan.get("baselines", {})
     plan_path = Path(plan["path"]) if plan.get("exists") else None
-    verify_scope(review_info, "整体", bases, inventory, plan_path)
+    policy = plan.get("auto_code_review")
+    verify_scope(review_info, "整体", bases, inventory, plan_path, policy)
     module_reviews = {}
     for group in plan.get("modules", []):
         report = parse_review_verdict(module_dir / "审查" / "模块审查" / f"{group}.md")
-        verify_scope(report, group, bases, inventory, plan_path)
+        verify_scope(report, group, bases, inventory, plan_path, policy)
         module_reviews[group] = report
 
     # Dual sanitization: scan all markdown docs under module_dir
@@ -559,19 +579,26 @@ def quality_metrics(plan: dict, module: dict) -> dict:
     return metrics
 
 
-def readiness_warnings(repos: Sequence[RepoInventory], plan_info: dict, mod_info: dict) -> List[str]:
+def readiness_warnings(repos: Sequence[RepoInventory], plan_info: dict, mod_info: dict, *, for_testing: bool = False) -> List[str]:
     warnings = []
     if not repos:
         warnings.append("未采集到仓库")
     for repo in repos:
         warnings.extend(f"{repo.repo} 采集错误 {error}" for error in repo.errors)
-        if repo.dirty_tracked or repo.dirty_untracked:
+        if not for_testing and (repo.dirty_tracked or repo.dirty_untracked):
             warnings.append(f"仓库 `{repo.repo}` 存在未提交改动")
         if repo.secret_hits:
             warnings.append(f"仓库 `{repo.repo}` 有 {len(repo.secret_hits)} 条脱敏告警")
     if not plan_info.get("total_slices"):
         warnings.append("缺少可核实的 03 切片账本")
-    if plan_info.get("not_accepted"):
+    if plan_info.get("auto_code_review_error"):
+        warnings.append(f"auto 代码审查选择无效，{plan_info['auto_code_review_error']}")
+    if plan_info.get("open_review_items"):
+        warnings.append("未审提测不能覆盖计划中的未核销项，" + ", ".join(plan_info["open_review_items"]))
+    if for_testing:
+        if any(n for state, n in plan_info.get("counts", {}).items() if state not in ("待人工测试", "已验收")):
+            warnings.append("仍有切片未达到待人工测试状态")
+    elif plan_info.get("not_accepted"):
         warnings.append("尚未验收 " + ", ".join(plan_info["not_accepted"]))
     if set(plan_info.get("modules", [])) != set(plan_info.get("baselines", {})):
         warnings.append("模块与逐仓基线不匹配，旧计划请补核起始提交")
@@ -583,8 +610,15 @@ def readiness_warnings(repos: Sequence[RepoInventory], plan_info: dict, mod_info
     else:
         if plan_info.get("exists") and Path(plan_info["path"]).parent != Path(mod_info["path"]):
             warnings.append("计划与审查材料分属不同目录，请核实交付范围")
+        dispatches = set()
         for scope, report in {**mod_info["module_reviews"], "整体": mod_info["review"]}.items():
-            if report["status"] != "passed" or report.get("legacy"):
+            if dispatches.intersection(report.get("dispatches", [])):
+                warnings.append(f"{scope} 与其他范围重复使用独立审查派发记录")
+            dispatches.update(report.get("dispatches", []))
+            if report["status"] == "skipped":
+                if not for_testing:
+                    warnings.append(f"{scope} 已授权跳过且未独立审查，仅可交人工测试，发布条件未满足")
+            elif report["status"] != "passed" or report.get("legacy"):
                 warnings.append(f"{scope} 审查待处理，{report['detail']}")
         if mod_info["doc_secret_hits"]:
             warnings.append("交付文档有脱敏告警")
@@ -598,6 +632,7 @@ def render_markdown(
     mod_info: Optional[Dict[str, object]],
     warnings: List[str],
     metrics: dict,
+    test_warnings: List[str],
 ) -> str:
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines: List[str] = [
@@ -608,6 +643,7 @@ def render_markdown(
     ]
 
     lines.extend(["", "## 1. 模式 A 收官就绪预警"])
+    lines.append("- 人工提测检查通过。" if not test_warnings else "- 人工提测受阻，" + " / ".join(test_warnings))
     if not warnings:
         lines.append("- ✅ 未发现脏工作区、未验收切片、审查阻断或源码/文档脱敏告警。")
     else:
@@ -766,6 +802,7 @@ def main(argv: Sequence[str]) -> int:
         repos.append(inventory)
     mod_info = inspect_module_dir(module_dir, plan_info or {}, repos) if module_dir else None
     warnings = readiness_warnings(repos, plan_info or {}, mod_info or {})
+    test_warnings = readiness_warnings(repos, plan_info or {}, mod_info or {}, for_testing=True)
     metrics = quality_metrics(plan_info or {}, mod_info or {})
 
     if args.as_json:
@@ -775,11 +812,14 @@ def main(argv: Sequence[str]) -> int:
             "plan": plan_info,
             "module_dir": mod_info,
             "ready": not warnings,
+            "release_ready": not warnings,
+            "test_ready": not test_warnings,
+            "test_warnings": test_warnings,
             "warnings": warnings,
             "metrics": metrics,
         }, ensure_ascii=False, indent=2))
     else:
-        print(render_markdown(workspace, repos, plan_info, mod_info, warnings, metrics))
+        print(render_markdown(workspace, repos, plan_info, mod_info, warnings, metrics, test_warnings))
     return 2 if any(repo.errors for repo in repos) else 0
 
 
