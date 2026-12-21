@@ -23,7 +23,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "_shared"))
-from review_scope import (auto_review_policy, contract_digest, delivery_scope_text, digest, git_output, plan_bases,
+from review_scope import (AUTO_REVIEW_V2, auto_review_policy, contract_digest, delivery_scope_text, digest, git_output, plan_bases,
                           repo_id, review_fingerprint, run_git, scope_bases, validate_base, worktree_digest)
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -155,6 +155,41 @@ def is_test_path(rel_path: str) -> bool:
         or ".spec." in norm
         or ".test." in norm
     )
+
+
+def implementation_state(repo: Path, plan: Path) -> str:
+    """给补证与实质回修区分实现版本，完整范围与脱敏仍使用原快照。"""
+    def included(name: str) -> bool:
+        artifact = plan.parent.parent.name == ".docs" and (repo / name).is_relative_to(plan.parent)
+        return not artifact and not is_test_path(name)
+
+    contents, staged = {}, {}
+    for entry in git_output(repo, "ls-files", "--stage", "-z").split("\0"):
+        metadata, _, name = entry.partition("\t")
+        if entry and included(name):
+            mode, blob, stage = metadata.split()
+            if stage != "0":
+                raise ValueError(f"{name} 仍有合并冲突")
+            contents[name] = [mode, blob]
+    for entry in git_output(repo, "status", "--porcelain=v1", "--no-renames", "-z", "-uall").split("\0"):
+        if not entry or entry[1] == " " or not included(entry[3:]):
+            continue
+        name = entry[3:]
+        path = repo / name
+        indexed = contents.get(name)
+        if entry[0] not in " ?" and indexed:
+            staged[name] = indexed
+        if path.is_symlink():
+            content = str(path.readlink())
+        elif path.is_file():
+            content = git_output(repo, "hash-object", f"--path={name}", "--", name).strip()
+        elif path.is_dir():
+            content = worktree_digest(path) + git_output(path, "rev-parse", "HEAD").strip()
+        else:
+            contents.pop(name, None)
+            continue
+        contents[name] = [indexed[0] if indexed else "100644", content]
+    return digest([contents, staged])
 
 
 def snippet_of(line: str, limit: int = 120) -> str:
@@ -976,8 +1011,13 @@ def main(argv: Sequence[str]) -> int:
         dirty = {r.repo: r.worktree_digest for r in reports if r.worktree_digest}
         matched = delivery_check["matched"] if delivery_check is not None else None
         manifest = delivery_check["manifest_digest"] if delivery_check is not None else None
+        implementation = None
+        if (policy or {}).get("protocol") == AUTO_REVIEW_V2:
+            implementation = {repo_id(workspace, repo): implementation_state(repo, plan_path) for repo in repo_paths}
         snapshot = {"scope": scope, "bases": starts, "heads": heads, "dirty": dirty, "contract": contract,
-                    "fingerprint": review_fingerprint(scope, starts, heads, dirty, contract, policy, matched, manifest)}
+                    "fingerprint": review_fingerprint(scope, starts, heads, dirty, contract, policy, matched, manifest, implementation)}
+        if implementation is not None:
+            snapshot["implementation"] = implementation
         if policy is not None:
             snapshot.update(auto_code_review=policy, delivery_matched=matched, delivery_digest=manifest)
 

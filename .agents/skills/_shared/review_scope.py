@@ -10,6 +10,9 @@ from pathlib import Path
 from typing import Dict, Iterator, Optional, Sequence, Tuple
 
 
+AUTO_REVIEW_V2 = "auto-review-v2"
+
+
 def run_git(repo_path: Path, args: Sequence[str]) -> Tuple[int, str, str]:
     # status 也可能刷新索引。禁用可选写锁，按字面值解释文件名。
     command = ["git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.quotepath=false"]
@@ -116,6 +119,15 @@ def recorded_value(value: object) -> bool:
                                               "无依据", "待补", "未知", "n/a", "null", "none", "unknown", "tbd"})
 
 
+def unique_fields(pairs: list) -> dict:
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"记录有重复字段或问题编号 {key}")
+        fields[key] = value
+    return fields
+
+
 def auto_review_policy(text: str) -> Optional[dict]:
     """只有新 auto 批次在 03 文首登记选择。旧计划和 step 保留原审查协议。"""
     header = re.split(r"^#{2,3} ", text, maxsplit=1, flags=re.M)[0]
@@ -126,9 +138,11 @@ def auto_review_policy(text: str) -> Optional[dict]:
     modes = re.findall(r"^>\s*\*\*已确认执行模式\*\*[：:]\s*`?(step|auto)\b", header, re.M)
     if modes != ["auto"] or len(entries) != 1:
         raise ValueError("代码审查选项只能在本批唯一的 auto 计划文首登记")
-    policy = json.loads(entries[0])
+    policy = json.loads(entries[0], object_pairs_hook=unique_fields)
     if not isinstance(policy, dict) or policy.get("choice") not in ("skip", "quick", "standard", "strict"):
         raise ValueError("新 auto 批次尚无有效选择，须在启动入口取得用户明确选择")
+    if "protocol" in policy and policy["protocol"] not in ("phase1-auto", AUTO_REVIEW_V2):
+        raise ValueError("未知的 auto 代码审查协议，请核对原计划")
     if not all(recorded_value(policy.get(key)) for key in ("batch", "source", "quote")):
         raise ValueError("缺少批次标识、可追溯的用户消息来源或选择原话")
     # 可机械对照的直接选项；自由表述的语义与来源须由执行者回查原消息。
@@ -173,10 +187,12 @@ def delivery_scope_text(text: str) -> str:
 
 def review_fingerprint(scope: str, bases: Dict[str, str], heads: Dict[str, str], dirty: Dict[str, str],
                        contract: str, policy: Optional[dict] = None, delivery_matched: Optional[bool] = None,
-                       delivery_digest: Optional[str] = None) -> str:
+                       delivery_digest: Optional[str] = None, implementation: Optional[dict] = None) -> str:
     fields = [scope, bases, heads, dirty, contract]
     if policy is not None:
         fields.extend([policy, delivery_matched, delivery_digest])
+        if policy.get("protocol") == AUTO_REVIEW_V2:
+            fields.append(implementation)
     return digest(fields)
 
 

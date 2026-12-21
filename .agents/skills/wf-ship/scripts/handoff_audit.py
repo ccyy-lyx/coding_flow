@@ -22,7 +22,8 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(Path(__file__).resolve().parents[2] / "_shared"), str(Path(__file__).resolve().parent)]
-from review_scope import auto_review_policy, plan_bases, recorded_value, repo_id, run_git, table_rows
+from issue_dispositions import disposition_gates, disposition_metrics, read_events, repair_limit
+from review_scope import AUTO_REVIEW_V2, auto_review_policy, plan_bases, recorded_value, repo_id, run_git, table_rows
 from review_records import parse_review_verdict, verify_scope
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -342,7 +343,7 @@ def inspect_repo(repo_path: Path, explicit_base: Optional[str]) -> RepoInventory
     return inv
 
 
-def parse_plan_file(plan_path: Path) -> Dict[str, object]:
+def parse_plan_file(plan_path: Path, workspace: Path | None = None) -> Dict[str, object]:
     if not plan_path.is_file():
         return {"exists": False, "path": str(plan_path)}
     text = plan_path.read_text(encoding="utf-8-sig")
@@ -419,8 +420,16 @@ def parse_plan_file(plan_path: Path) -> Dict[str, object]:
         policy = auto_review_policy(text)
     except ValueError as error:
         policy_error = str(error)
+    modern = (policy or {}).get("protocol") == AUTO_REVIEW_V2
+    issue_events, issue_states, event_error = {}, {}, None
+    if modern:
+        try:
+            root = workspace or (plan_path.parent.parent.parent if plan_path.parent.parent.name == ".docs" else plan_path.parent)
+            issue_events, issue_states = read_events(text, plan_path.parent, policy["modules"], repair_limit(plan_path, root))
+        except (OSError, ValueError) as error:
+            event_error = str(error)
     open_items = []
-    if policy and policy["choice"] == "skip":
+    if modern or (policy and policy["choice"] == "skip"):
         for row in table_rows(text, "问题编号"):
             state = row.get("解决状态或停机原因")
             if state is not None and recorded_value(row["问题编号"]):
@@ -436,6 +445,7 @@ def parse_plan_file(plan_path: Path) -> Dict[str, object]:
         "baselines": plan_bases(text),
         "auto_code_review": policy,
         "auto_code_review_error": policy_error,
+        **({"issue_events": issue_events, "issue_states": issue_states, "issue_event_error": event_error} if modern else {}),
         "open_review_items": open_items,
         "quality": list(table_rows(text, "统计对象")),
         "activities": list(table_rows(text, "活动范围")),
@@ -474,7 +484,8 @@ def inspect_module_dir(module_dir: Path, plan: dict, repos: Sequence[RepoInvento
                 mtime = dt.datetime.fromtimestamp(fp.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
                 found.append({"rel": norm_path(str(fp.relative_to(module_dir))), "mtime": mtime})
 
-    review_info = parse_review_verdict(module_dir / "审查" / "最新审查.md")
+    events = plan.get("issue_events", {})
+    review_info = parse_review_verdict(module_dir / "审查" / "最新审查.md", module_dir, events)
     inventory = {repo.repo: repo for repo in repos}
     bases = plan.get("baselines", {})
     plan_path = Path(plan["path"]) if plan.get("exists") else None
@@ -482,7 +493,7 @@ def inspect_module_dir(module_dir: Path, plan: dict, repos: Sequence[RepoInvento
     verify_scope(review_info, "整体", bases, inventory, plan_path, policy)
     module_reviews = {}
     for group in plan.get("modules", []):
-        report = parse_review_verdict(module_dir / "审查" / "模块审查" / f"{group}.md")
+        report = parse_review_verdict(module_dir / "审查" / "模块审查" / f"{group}.md", module_dir, events)
         verify_scope(report, group, bases, inventory, plan_path, policy)
         module_reviews[group] = report
 
@@ -501,6 +512,8 @@ def inspect_module_dir(module_dir: Path, plan: dict, repos: Sequence[RepoInvento
         "artifacts": found,
         "review": review_info,
         "module_reviews": module_reviews,
+        "disposition_warnings": (disposition_gates(plan, {**module_reviews, "整体": review_info})
+                                 if (policy or {}).get("protocol") == AUTO_REVIEW_V2 else {}),
         "doc_secret_hits": [asdict(h) for h in doc_secrets],
     }
 
@@ -576,6 +589,8 @@ def quality_metrics(plan: dict, module: dict) -> dict:
         "返工占比%": round(durations["返工"] * 100 / elapsed, 2) if elapsed and "返工" in durations else None,
         "实测模型用量": usage or None, "已记录费用": {key: str(value) for key, value in costs.items()} or None,
     })
+    if (plan.get("auto_code_review") or {}).get("protocol") == AUTO_REVIEW_V2 and not plan.get("issue_event_error"):
+        metrics.update(disposition_metrics(plan, {**module.get("module_reviews", {}), "整体": module.get("review", {})}))
     return metrics
 
 
@@ -594,7 +609,9 @@ def readiness_warnings(repos: Sequence[RepoInventory], plan_info: dict, mod_info
     if plan_info.get("auto_code_review_error"):
         warnings.append(f"auto 代码审查选择无效，{plan_info['auto_code_review_error']}")
     if plan_info.get("open_review_items"):
-        warnings.append("未审提测不能覆盖计划中的未核销项，" + ", ".join(plan_info["open_review_items"]))
+        warnings.append("计划仍有未核销项，" + ", ".join(plan_info["open_review_items"]))
+    if plan_info.get("issue_event_error"):
+        warnings.append(plan_info["issue_event_error"])
     if for_testing:
         if any(n for state, n in plan_info.get("counts", {}).items() if state not in ("待人工测试", "已验收")):
             warnings.append("仍有切片未达到待人工测试状态")
@@ -620,9 +637,25 @@ def readiness_warnings(repos: Sequence[RepoInventory], plan_info: dict, mod_info
                     warnings.append(f"{scope} 已授权跳过且未独立审查，仅可交人工测试，发布条件未满足")
             elif report["status"] != "passed" or report.get("legacy"):
                 warnings.append(f"{scope} 审查待处理，{report['detail']}")
+            warnings.extend(f"{scope} {reason}" for reason in mod_info.get("disposition_warnings", {}).get(scope, []))
         if mod_info["doc_secret_hits"]:
             warnings.append("交付文档有脱敏告警")
     return warnings
+
+
+def review_gates(plan: dict, module: dict, repos: list, test_warnings: list) -> dict:
+    policy = plan.get("auto_code_review") or {}
+    notes = module.get("disposition_warnings", {})
+    eligible = (policy.get("protocol") == AUTO_REVIEW_V2 and policy.get("choice") in ("quick", "standard", "strict")
+                and not plan.get("open_review_items") and not plan.get("issue_event_error")
+                and not module.get("doc_secret_hits") and not any("待拍板" in change["status"] for change in plan["sec5_changes"]))
+    unsafe = {repo.repo for repo in repos if repo.errors or repo.secret_hits}
+    modules = {group: bool(eligible and group in notes and not notes[group]
+                          and not unsafe.intersection(plan["baselines"].get(group, {}))) for group in plan.get("modules", [])}
+    overall = bool(modules and all(modules.values()) and "整体" in notes and not notes["整体"])
+    candidate = overall and not test_warnings
+    clean = all(not repo.dirty_tracked and not repo.dirty_untracked for repo in repos)
+    return {"模块": modules, "整体": overall, "合并": candidate and clean, "测试部署": candidate}
 
 
 def render_markdown(
@@ -644,6 +677,9 @@ def render_markdown(
 
     lines.extend(["", "## 1. 模式 A 收官就绪预警"])
     lines.append("- 人工提测检查通过。" if not test_warnings else "- 人工提测受阻，" + " / ".join(test_warnings))
+    if ((plan_info or {}).get("auto_code_review") or {}).get("protocol") == AUTO_REVIEW_V2:
+        gates = review_gates(plan_info, mod_info or {}, repos, test_warnings)
+        lines.append("- 本批审查门禁 " + json.dumps(gates, ensure_ascii=False))
     if not warnings:
         lines.append("- ✅ 未发现脏工作区、未验收切片、审查阻断或源码/文档脱敏告警。")
     else:
@@ -785,7 +821,7 @@ def main(argv: Sequence[str]) -> int:
         plans = list(module_dir.glob("03-*.md"))
         if len(plans) == 1:
             plan_path = plans[0]
-    plan_info = parse_plan_file(plan_path) if plan_path else None
+    plan_info = parse_plan_file(plan_path, workspace) if plan_path else None
     starts = {}
     for bases in (plan_info or {}).get("baselines", {}).values():
         for key, base in bases.items():
@@ -804,6 +840,7 @@ def main(argv: Sequence[str]) -> int:
     warnings = readiness_warnings(repos, plan_info or {}, mod_info or {})
     test_warnings = readiness_warnings(repos, plan_info or {}, mod_info or {}, for_testing=True)
     metrics = quality_metrics(plan_info or {}, mod_info or {})
+    gates = review_gates(plan_info or {}, mod_info or {}, repos, test_warnings)
 
     if args.as_json:
         print(json.dumps({
@@ -814,6 +851,7 @@ def main(argv: Sequence[str]) -> int:
             "ready": not warnings,
             "release_ready": not warnings,
             "test_ready": not test_warnings,
+            **({"review_gates": gates} if ((plan_info or {}).get("auto_code_review") or {}).get("protocol") == AUTO_REVIEW_V2 else {}),
             "test_warnings": test_warnings,
             "warnings": warnings,
             "metrics": metrics,

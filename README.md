@@ -30,7 +30,9 @@
 
 每个完整功能模块开工前在 `03` §2.3 登记各仓起点。`module` 预检覆盖已提交、暂存、未暂存、未跟踪、删除和重命名。三档审查都在每个模块及整批分别核对业务和工程两轴，只有一名审查员也要两次独立派发。只有开发上下文时按原规则接力。各档都保留风险最低要求和必要专项证据。显式跳过沿用原起点逐模块及整批对账、留存自检、逐片验证和整批回归证据，登记未审并等人工验收。交付时按 `03` §2.4 汇总首审、返工、等待与实际费用，通用经验经批准后回流。
 
-旧项目更新时整包带上 `.agents/skills/_shared/` 和 `wf-ship/scripts/`，比对已有 `AGENTS.md` 和项目基线，只合入适用的入口与加严项。旧批次及文首无 `auto_code_review` 的旧计划沿用原必审规则，续跑不补问。新批次一经选定按计划与快照核实来源和版本。`handoff_audit.py --json` 的 `test_ready` 表示可提请人工测试，`ready` / `release_ready` 检查发布条件；授权跳过不会产生独立通过或发布授权。旧双轴报告可读取，缺少版本依据时需补核。命令和报告格式见 [审查技能](.agents/skills/wf-review/SKILL.md) 和 [交付技能](.agents/skills/wf-ship/SKILL.md)。
+旧项目更新时整包带上 `.agents/skills/_shared/` 和 `wf-ship/scripts/`，比对已有 `AGENTS.md` 和项目基线，只合入适用的入口与加严项。step、历史计划和 `phase1-auto` 沿用各自原协议，续跑不补标。新 auto 计划固定 `auto_code_review.protocol = auto-review-v2`。三种独立审查档允许主管按五项条件登记已证实的轻微缺陷，保留原严重度、双轴结论和跟进责任。模块与整体复核累积影响，两次实质回修未过先攻坚，第三次未过立即熔断。细则见[风险策略 §1.2](.agents/rules/风险识别与检查策略.md)。
+
+`handoff_audit.py --json` 的 `test_ready` 表示可提请人工测试，`ready` / `release_ready` 检查收官条件。新版三档的 `review_gates` 报告模块、整体、合并和测试部署前的审查条件；实际操作沿用原授权，生产逐次批准。skip 如实登记未审，仅可提请人工测试。命令和报告格式见[审查技能](.agents/skills/wf-review/SKILL.md)和[交付技能](.agents/skills/wf-ship/SKILL.md)。
 
 ---
 
