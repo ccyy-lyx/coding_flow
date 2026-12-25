@@ -334,6 +334,73 @@ class TestWorkflowScripts(unittest.TestCase):
             data2 = json.loads(proc2.stdout)
             self.assertEqual(data2["module_dir"]["review"]["status"], "passed")
 
+    def test_template_sections_match_existing_plan_and_delivery_contracts(self) -> None:
+        """验证新增资料索引/视觉基线与界面证据模板保持旧解析约定和章节边界。"""
+        rules_dir = ROOT / ".agents" / "rules"
+        skills_dir = ROOT / ".agents" / "skills"
+        baseline = (rules_dir / "项目基线模板.md").read_text(encoding="utf-8")
+        self.assertIn("## 5. 项目特有工程红线", baseline)
+        self.assertIn("## 6. 风险加严与验证能力", baseline)
+        self.assertIn("## 7. 项目资料索引", baseline)
+        self.assertIn("## 8. 界面与视觉设计基线", baseline)
+
+        plan_template = (skills_dir / "wf-plan" / "resources" / "实现切片计划模板.md").read_text(encoding="utf-8")
+        plan_header = next(line for line in plan_template.splitlines() if line.startswith("| 编号 | 功能模块分组 |"))
+        self.assertIn("切片类型", plan_header)
+        self.assertIn("状态", plan_header)
+
+        delivery_template = (skills_dir / "wf-execute" / "resources" / "提测交付模板.md").read_text(encoding="utf-8")
+        manifest_at = delivery_template.index("### 4. 仓库与改动清单")
+        evidence_at = delivery_template.index("### 5. 新鲜验证证据")
+        visual_at = delivery_template.index("### 7. 界面与视觉自检证据")
+        self.assertLess(manifest_at, evidence_at)
+        self.assertLess(evidence_at, visual_at)
+        self.assertIn("- [新增] `〈仓库〉:〈相对路径〉`", delivery_template[manifest_at:evidence_at])
+
+        fix_template = (skills_dir / "wf-fix" / "resources" / "修护记录单模板.md").read_text(encoding="utf-8")
+        self.assertIn("| 仓库 | 起始提交 | 起始工作区 |", fix_template)
+        self.assertIn("界面与视觉核验（如涉及界面/样式）", fix_template)
+
+    def test_prototype_style_library_and_design_brief_contracts(self) -> None:
+        """验证原型阶段的风格参考库、设计简报与看后自评要求已写入并可按需引用。"""
+        design_dir = ROOT / ".agents" / "skills" / "wf-design"
+        design_skill = (design_dir / "SKILL.md").read_text(encoding="utf-8")
+        prototype_spec = (design_dir / "resources" / "原型与风格参考规范.md").read_text(encoding="utf-8")
+        style_library_path = design_dir / "resources" / "原型视觉风格参考库.md"
+        style_library = style_library_path.read_text(encoding="utf-8")
+        design_template = (design_dir / "resources" / "方案设计模板.md").read_text(encoding="utf-8")
+        review_checklist = (design_dir / "resources" / "设计审查检查单.md").read_text(encoding="utf-8")
+
+        self.assertIn("原型视觉风格参考库.md", design_skill)
+        self.assertIn("设计简报", design_skill)
+        self.assertIn("至少修正一轮", design_skill)
+        self.assertIn("## 2. 原型开工前：设计简报、令牌与布局概念", prototype_spec)
+        self.assertIn("原型视觉风格参考库.md", prototype_spec)
+        self.assertIn("两遍完成：实际查看", prototype_spec)
+        self.assertIn("给用户确认前快速自查", prototype_spec)
+        self.assertIn("设计简报摘要", design_template)
+        self.assertIn("风格参考与调整", design_template)
+        self.assertIn("布局概念与主焦点", design_template)
+        self.assertIn("设计简报", review_checklist)
+        self.assertIn("截图自评", review_checklist)
+
+        self.assertTrue(style_library_path.is_file())
+        for marker in (
+            "### C1 数据后台与运营控制台",
+            "### C2 消费服务与展示页",
+            "### C3 开发者工具与文档控制台",
+            "### C4 内容阅读与知识库",
+            "### C5 电商与商品展示",
+            "### C6 设置、表单与引导流程",
+            "### C7 移动端工具与轻量应用",
+            "**适合**",
+            "**布局重心**",
+            "**示例色板**",
+            "**避免**",
+            "**原型自检**",
+        ):
+            self.assertIn(marker, style_library)
+
 
 class ReviewScopeTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -368,6 +435,35 @@ class ReviewScopeTests(unittest.TestCase):
             f"| M1 | server | {self.base} | 干净 | 2026-01-01T00:00:00Z |\n" + extra,
             encoding="utf-8",
         )
+
+    def test_plan_template_with_slice_type_column_still_preflights(self) -> None:
+        """验证 03 模板新增切片类型与界面验证列后，模块预检仍能解析账本和逐仓起点。"""
+        template = (ROOT / ".agents" / "skills" / "wf-plan" / "resources" / "实现切片计划模板.md").read_text(encoding="utf-8")
+        header = next(line for line in template.splitlines() if line.startswith("| 编号 | 功能模块分组 |"))
+        cells = [cell.strip() for cell in header.strip("|").split("|")]
+        values = {
+            "编号": "S1",
+            "功能模块分组": "M1 设备管理",
+            "切片标题": "设备列表",
+            "仓库/端": "server",
+            "切片类型": "前端",
+            "前置依赖": "—",
+            "做完你能看到/点到什么（人话效果与黄金样例）": "能看到设备列表与状态",
+            "状态": "已验收",
+        }
+        row = "| " + " | ".join(values.get(cell, "测试证据") for cell in cells) + " |"
+        self.plan.write_text(
+            "### 2.1 切片总览与进度账本\n"
+            + header + "\n| " + " | ".join("---" for _ in cells) + " |\n" + row + "\n"
+            "### 2.2 断点续跑记录\n\n### 2.3 模块基线与审查索引\n"
+            "| 模块 | 仓库 | 起始提交 | 起始工作区 | 开始时间 | 结束时间 | 审查索引与轮次 | 结论与指纹 |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+            f"| M1 | server | {self.base} | 干净 | 2026-01-01T00:00:00Z | 2026-01-01T01:00:00Z | 审查/模块审查/M1.md | — |\n",
+            encoding="utf-8",
+        )
+        data = self.collect("--mode", "module", "--plan", str(self.plan), "--module", "M1")
+        self.assertEqual(data["snapshot"]["scope"], "M1")
+        self.assertEqual(data["snapshot"]["bases"], {"server": self.base})
 
     def test_module_combines_commits_index_worktree_untracked_and_rename(self) -> None:
         source = self.repo / "src/index.py"
